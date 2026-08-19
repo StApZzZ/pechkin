@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+from pathlib import Path
 
 from ..config import settings
 from . import cli
@@ -28,8 +30,32 @@ log = logging.getLogger(__name__)
 NAME = "codex_cli"
 
 
+def auth_file() -> Path:
+    home = settings.codex_home or os.path.expanduser("~/.codex")
+    return Path(home) / "auth.json"
+
+
 def available() -> bool:
-    return cli.binary(settings.codex_bin) is not None
+    """Есть бинарь и есть вход.
+
+    Наличие входа проверяется по файлу авторизации, а не запуском: без него
+    codex всё равно доходит до API, получает 401 и пять раз переподключается —
+    полминуты и портянка в логе на каждой пачке новостей, хотя ответ известен
+    заранее.
+    """
+    if cli.binary(settings.codex_bin) is None:
+        return False
+    if settings.codex_use_api_key:
+        return True
+    return auth_file().exists()
+
+
+def why_unavailable() -> str:
+    if cli.binary(settings.codex_bin) is None:
+        return "не установлен"
+    if not auth_file().exists():
+        return "нет входа: ./scripts/codex_login.sh"
+    return ""
 
 
 async def complete_json(system: str, user: str, schema: dict) -> dict:

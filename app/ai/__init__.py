@@ -73,6 +73,9 @@ def describe() -> str:
         if name == api.NAME and ok:
             detail = f" ({settings.ai_provider}/{api.current_model()})"
         elif name == codex_cli.NAME:
-            detail = f" ({settings.codex_model})" if settings.codex_model else ""
+            if ok:
+                detail = f" ({settings.codex_model})" if settings.codex_model else " (подписка)"
+            else:
+                detail = f" ({codex_cli.why_unavailable()})"
         parts.append(f"{mark} {name}{detail}")
     return ", ".join(parts) or "цепочка пуста"

@@ -102,6 +102,12 @@ cp .env.example .env         # заполните BOT_TOKEN и SUPER_ADMIN_IDS
 docker compose up -d --build
 ```
 
+### Обновление боевого стенда
+
+```bash
+ssh root@<сервер> 'cd /opt/pechkin && ./scripts/update.sh'   # git pull + пересборка
+```
+
 ### Без Docker и без Postgres
 
 ```bash

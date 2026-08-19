@@ -1,0 +1,12 @@
+.env
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.session
+.idea/
+.vscode/
+.ruff_cache/
+
+# приватный ключ деплоя — лежит рядом, но в репозиторий не попадает
+deploy_prod_key*

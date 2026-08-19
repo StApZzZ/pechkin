@@ -1,0 +1,134 @@
+"""Общие помощники хендлеров: права, карточки, безопасное редактирование."""
+import html
+import logging
+
+from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup
+
+from .. import db, params
+from ..config import settings
+from ..db import repo
+from ..db.models import Feed, NewsItem, Topic
+from ..digest import feed_items_per_topic, feed_period
+from ..timeutil import fmt_local, humanize_days, parse_times
+
+log = logging.getLogger(__name__)
+
+
+def is_super(user_id: int) -> bool:
+    return user_id in settings.super_admins
+
+
+async def is_admin(user_id: int) -> bool:
+    if is_super(user_id):
+        return True
+    async with db.session() as s:
+        user = await repo.get_user_row(s, user_id)
+    return bool(user and user.is_admin)
+
+
+async def admin_ids() -> list[int]:
+    async with db.session() as s:
+        rows = await repo.admin_users(s)
+    return sorted({u.id for u in rows} | settings.super_admins)
+
+
+async def notify_admins(
+    bot: Bot, text: str, markup: InlineKeyboardMarkup | None = None
+) -> None:
+    for uid in await admin_ids():
+        try:
+            await bot.send_message(uid, text, reply_markup=markup)
+        except Exception as e:
+            log.info("Не доставлено админу %s: %s", uid, e)
+
+
+async def can_manage_feed(bot: Bot, user_id: int, feed: Feed) -> bool:
+    """Право настраивать площадку: владелец, админ чата или админ бота."""
+    if feed.owner_id == user_id or await is_admin(user_id):
+        return True
+    if feed.kind == "dm":
+        return feed.chat_id == user_id
+    try:
+        member = await bot.get_chat_member(feed.chat_id, user_id)
+    except Exception:
+        return False
+    return member.status in ("creator", "administrator")
+
+
+async def is_chat_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
+    if await is_admin(user_id):
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except Exception:
+        return False
+    return member.status in ("creator", "administrator")
+
+
+def topics_line(topics: list[Topic]) -> str:
+    if not topics:
+        return "не выбраны"
+    return ", ".join(f"{t.emoji} {html.escape(t.title)}".strip() for t in topics)
+
+
+def feed_card_text(feed: Feed, topics: list[Topic]) -> str:
+    title = feed.chat_title or ("Личная сводка" if feed.kind == "dm" else str(feed.chat_id))
+    icon = "👤" if feed.kind == "dm" else "📣"
+    times = ", ".join(f"{h:02d}:{m:02d}" for h, m in parse_times(feed.times)) or "—"
+    period_note = "" if feed.period_hours else " (общий)"
+    items_note = "" if feed.items_per_topic else " (общий)"
+    lines = [
+        f"{icon} <b>{html.escape(title)}</b>",
+    ]
+    if feed.kind != "dm":
+        lines.append(f"ID чата: <code>{feed.chat_id}</code>")
+    lines += [
+        "",
+        f"🗂 Темы ({len(topics)}): {topics_line(topics)}",
+        f"🕓 Время: {times} ({settings.tz_name})",
+        f"📅 Дни: {humanize_days(feed.days)}",
+        (
+            f"⏱ Период: {feed_period(feed)} ч.{period_note} · "
+            f"🔢 Новостей в теме: {feed_items_per_topic(feed)}{items_note}"
+        ),
+        f"Статус: {'✅ включена' if feed.enabled else '⏸ выключена'}",
+        f"Следующий выпуск: {fmt_local(feed.next_run_at) if feed.enabled else '—'}",
+        f"Последний выпуск: {fmt_local(feed.last_run_at)}",
+    ]
+    return "\n".join(lines)
+
+
+def news_line(index: int, item: NewsItem, show_summary: bool = True) -> str:
+    title = html.escape(" ".join(item.title.split())[:180])
+    url = html.escape(item.url, quote=True)
+    source = html.escape(item.source_title or "")
+    when = fmt_local(item.published_at)
+    text = f"{index}. <a href=\"{url}\">{title}</a>\n    <i>{source} · {when}</i>"
+    if show_summary and item.summary:
+        text += f"\n    {html.escape(' '.join(item.summary.split())[:220])}"
+    return text
+
+
+async def safe_edit(
+    cb: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None = None
+) -> None:
+    """edit_text, не падающий на «message is not modified» и на старых сообщениях."""
+    try:
+        await cb.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as e:
+        if "message is not modified" in str(e):
+            return
+        try:
+            await cb.message.answer(text, reply_markup=markup)
+        except Exception:
+            log.info("Не удалось обновить сообщение: %s", e)
+
+
+def bot_link() -> str:
+    return f"@{settings.bot_username}"
+
+
+def period_hours() -> int:
+    return params.get_int("digest_period_hours")

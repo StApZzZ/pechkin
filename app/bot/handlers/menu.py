@@ -1,0 +1,115 @@
+"""Команды, нижнее меню и обработка «всего остального».
+
+Роутер подключается первым: кнопки меню должны срабатывать в любом состоянии.
+"""
+from aiogram import F, Router
+from aiogram.filters import Command, CommandStart, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+from ... import db
+from ...db import repo
+from .. import keyboards as kb
+from .. import texts
+from ..common import is_admin
+from . import admin, feeds, mytopics, news
+
+router = Router(name="menu")
+
+PRIVATE = F.chat.type == "private"
+
+
+async def _touch(message: Message) -> bool:
+    async with db.session() as s:
+        await repo.get_or_create_user(s, message.from_user)
+        await s.commit()
+    return await is_admin(message.from_user.id)
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    if message.chat.type != "private":
+        await message.answer(
+            "👋 Я собираю новости по темам и публикую сводку «Топ тем».\n"
+            "Администратор чата может настроить выпуск командой /setup."
+        )
+        return
+    admin_flag = await _touch(message)
+    await message.answer(
+        texts.welcome(message.from_user.first_name),
+        reply_markup=kb.main_menu(admin_flag),
+    )
+
+
+@router.message(Command("help"))
+@router.message(PRIVATE, F.text == kb.BTN_HELP)
+async def cmd_help(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(texts.HELP, reply_markup=kb.main_menu(await is_admin(message.from_user.id)))
+
+
+@router.message(Command("id"))
+async def cmd_id(message: Message) -> None:
+    await message.answer(
+        f"ID чата: <code>{message.chat.id}</code>\n"
+        f"Ваш ID: <code>{message.from_user.id}</code>"
+    )
+
+
+@router.message(PRIVATE, F.text == kb.BTN_CANCEL)
+async def cmd_cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(
+        "Отменено.", reply_markup=kb.main_menu(await is_admin(message.from_user.id))
+    )
+
+
+@router.message(PRIVATE, F.text == kb.BTN_NEWS)
+async def btn_news(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await _touch(message)
+    await news.show_topics(message, message.from_user.id)
+
+
+@router.message(PRIVATE, F.text == kb.BTN_DIGEST)
+async def btn_digest(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await _touch(message)
+    await feeds.show_my_digest(message, message.from_user.id)
+
+
+@router.message(PRIVATE, F.text == kb.BTN_TOPICS)
+async def btn_topics(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await _touch(message)
+    await mytopics.show_my_topics(message, message.from_user.id)
+
+
+@router.message(PRIVATE, F.text == kb.BTN_PLACES)
+async def btn_places(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await _touch(message)
+    await feeds.show_places(message, message.from_user.id)
+
+
+@router.message(PRIVATE, F.text == kb.BTN_ADMIN)
+async def btn_admin(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await _touch(message)
+    await admin.show_admin(message, message.from_user.id)
+
+
+@router.callback_query(F.data == "noop")
+async def noop(cb: CallbackQuery) -> None:
+    await cb.answer()
+
+
+fallback_router = Router(name="fallback")
+
+
+@fallback_router.message(PRIVATE, StateFilter(None), F.text)
+async def fallback(message: Message) -> None:
+    await message.answer(
+        texts.USE_BUTTONS, reply_markup=kb.main_menu(await is_admin(message.from_user.id))
+    )

@@ -1,0 +1,597 @@
+"""Площадки публикации: личная сводка, каналы и чаты, их расписание и темы."""
+import html
+import logging
+from datetime import datetime, timezone
+
+from aiogram import Bot, F, Router
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
+
+from ... import db, digest
+from ...db import repo
+from ...db.models import Feed
+from ...timeutil import DAY_PRESETS, add_time, compute_next_run, parse_hhmm, remove_time
+from .. import keyboards as kb
+from .. import texts
+from ..common import (
+    can_manage_feed,
+    feed_card_text,
+    is_admin,
+    is_chat_admin,
+    safe_edit,
+)
+from ..states import FeedFlow
+
+log = logging.getLogger(__name__)
+router = Router(name="feeds")
+
+GROUP_TYPES = ("group", "supergroup", "channel")
+
+
+async def _reschedule(feed: Feed) -> None:
+    feed.next_run_at = (
+        compute_next_run(feed.times, feed.days, after=datetime.now(timezone.utc))
+        if feed.enabled
+        else None
+    )
+
+
+async def ensure_dm_feed(user_id: int) -> int:
+    """Личная сводка пользователя: создаёт при первом обращении."""
+    async with db.session() as s:
+        feed = await repo.feed_for_chat(s, user_id)
+        if feed is None:
+            topic_ids = [t.id for t in await repo.global_topics(s)]
+            feed = await repo.create_feed(
+                s,
+                chat_id=user_id,
+                owner_id=user_id,
+                kind="dm",
+                chat_title="Личная сводка",
+                topic_ids=topic_ids,
+            )
+            await _reschedule(feed)
+        await s.commit()
+        return feed.id
+
+
+async def _feed_view(feed_id: int) -> tuple[str, object] | None:
+    async with db.session() as s:
+        feed = await repo.get_feed(s, feed_id)
+        if feed is None:
+            return None
+        topics = await repo.feed_topics(s, feed.id)
+    return feed_card_text(feed, topics), kb.feed_card_kb(feed)
+
+
+async def show_my_digest(message: Message, user_id: int) -> None:
+    feed_id = await ensure_dm_feed(user_id)
+    view = await _feed_view(feed_id)
+    if view is None:
+        return
+    text, markup = view
+    await message.answer(f"{texts.DIGEST_INTRO}\n\n{text}", reply_markup=markup)
+
+
+async def _manageable_feeds(user_id: int) -> list[Feed]:
+    async with db.session() as s:
+        if await is_admin(user_id):
+            feeds = await repo.all_feeds(s, kind="chat")
+        else:
+            feeds = [f for f in await repo.user_feeds(s, user_id) if f.kind == "chat"]
+    return feeds
+
+
+async def show_places(message: Message, user_id: int) -> None:
+    feeds = await _manageable_feeds(user_id)
+    text = texts.PLACES_INTRO
+    if not feeds:
+        text += "\n\nПока ни одной площадки не добавлено."
+    await message.answer(text, reply_markup=kb.feeds_list_kb(feeds))
+
+
+@router.message(Command("digest"))
+async def cmd_digest(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    if message.chat.type != "private":
+        await message.answer("Личная сводка настраивается в личке бота.")
+        return
+    await show_my_digest(message, message.from_user.id)
+
+
+@router.message(Command("setup"))
+async def cmd_setup(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    if message.chat.type == "private":
+        await show_places(message, message.from_user.id)
+        return
+    if not await is_chat_admin(message.bot, message.chat.id, message.from_user.id):
+        await message.answer(texts.SETUP_NOT_ADMIN)
+        return
+    async with db.session() as s:
+        feed = await repo.feed_for_chat(s, message.chat.id)
+        if feed is None:
+            topic_ids = [t.id for t in await repo.global_topics(s)]
+            feed = await repo.create_feed(
+                s,
+                chat_id=message.chat.id,
+                owner_id=message.from_user.id,
+                kind="chat",
+                chat_title=message.chat.title or str(message.chat.id),
+                topic_ids=topic_ids,
+            )
+            await _reschedule(feed)
+        elif message.chat.title and feed.chat_title != message.chat.title:
+            feed.chat_title = message.chat.title
+        await s.commit()
+        feed_id = feed.id
+    view = await _feed_view(feed_id)
+    if view:
+        text, markup = view
+        await message.answer(text, reply_markup=markup)
+
+
+# --- Добавление площадки из лички ---
+
+@router.callback_query(kb.FeedCb.filter(F.action == "new"))
+async def cb_new_place(cb: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(FeedFlow.add_place)
+    await cb.message.answer(texts.PLACE_ADD, reply_markup=kb.place_picker())
+    await cb.answer()
+
+
+@router.message(F.chat_shared)
+async def got_chat_shared(message: Message, state: FSMContext) -> None:
+    shared = message.chat_shared
+    title = shared.title or (f"@{shared.username}" if shared.username else str(shared.chat_id))
+    await _create_place(message, shared.chat_id, title)
+    await state.clear()
+
+
+@router.message(FeedFlow.add_place, F.text)
+async def got_chat_id(message: Message, state: FSMContext) -> None:
+    raw = message.text.strip().replace(" ", "")
+    if not raw.lstrip("-").isdigit():
+        await message.answer(
+            "Нужен числовой ID чата (например <code>-1001234567890</code>) "
+            "или выбор чата кнопкой."
+        )
+        return
+    chat_id = int(raw)
+    user_id = message.from_user.id
+    if not await is_chat_admin(message.bot, chat_id, user_id):
+        await message.answer(
+            "⛔ Не удалось подтвердить, что вы администратор этого чата. "
+            "Добавьте бота в чат админом и выберите чат кнопкой ниже."
+        )
+        return
+    title = str(chat_id)
+    try:
+        chat = await message.bot.get_chat(chat_id)
+        title = chat.title or chat.full_name or title
+    except Exception:
+        log.info("Не удалось получить данные чата %s", chat_id)
+    await _create_place(message, chat_id, title)
+    await state.clear()
+
+
+async def _create_place(message: Message, chat_id: int, title: str) -> None:
+    async with db.session() as s:
+        feed = await repo.feed_for_chat(s, chat_id)
+        created = feed is None
+        if feed is None:
+            topic_ids = [t.id for t in await repo.global_topics(s)]
+            feed = await repo.create_feed(
+                s,
+                chat_id=chat_id,
+                owner_id=message.from_user.id,
+                kind="chat",
+                chat_title=title[:256],
+                topic_ids=topic_ids,
+            )
+            await _reschedule(feed)
+        else:
+            feed.chat_title = title[:256]
+        await s.commit()
+        feed_id = feed.id
+    await message.answer(
+        ("✅ Площадка добавлена." if created else "ℹ️ Эта площадка уже настроена."),
+        reply_markup=kb.main_menu(await is_admin(message.from_user.id)),
+    )
+    view = await _feed_view(feed_id)
+    if view:
+        text, markup = view
+        await message.answer(text, reply_markup=markup)
+
+
+@router.my_chat_member()
+async def bot_membership(event: ChatMemberUpdated, bot: Bot) -> None:
+    """Бота добавили в канал/чат или убрали оттуда."""
+    if event.chat.type not in GROUP_TYPES:
+        return
+    status = event.new_chat_member.status
+    actor = event.from_user.id if event.from_user else 0
+    if status in ("administrator", "member"):
+        async with db.session() as s:
+            feed = await repo.feed_for_chat(s, event.chat.id)
+            created = feed is None
+            if feed is None:
+                topic_ids = [t.id for t in await repo.global_topics(s)]
+                feed = await repo.create_feed(
+                    s,
+                    chat_id=event.chat.id,
+                    owner_id=actor,
+                    kind="chat",
+                    chat_title=(event.chat.title or str(event.chat.id))[:256],
+                    topic_ids=topic_ids,
+                )
+                await _reschedule(feed)
+            await s.commit()
+            feed_id = feed.id
+        if created and actor:
+            view = await _feed_view(feed_id)
+            if view:
+                text, markup = view
+                try:
+                    await bot.send_message(
+                        actor,
+                        "📣 Бот добавлен в "
+                        f"«{html.escape(event.chat.title or str(event.chat.id))}». "
+                        "Настройте выпуск:\n\n" + text,
+                        reply_markup=markup,
+                    )
+                except Exception:
+                    log.info("Не удалось написать в личку пользователю %s", actor)
+        return
+    if status in ("left", "kicked"):
+        async with db.session() as s:
+            feed = await repo.feed_for_chat(s, event.chat.id)
+            if feed is not None:
+                feed.enabled = False
+                feed.next_run_at = None
+            await s.commit()
+
+
+# --- Карточка площадки и её настройка ---
+
+async def _load(cb: CallbackQuery, feed_id: int) -> Feed | None:
+    async with db.session() as s:
+        feed = await repo.get_feed(s, feed_id)
+    if feed is None:
+        await cb.answer("Площадка удалена", show_alert=True)
+        return None
+    if not await can_manage_feed(cb.bot, cb.from_user.id, feed):
+        await cb.answer("⛔ Нет прав на эту площадку", show_alert=True)
+        return None
+    return feed
+
+
+async def _refresh(cb: CallbackQuery, feed_id: int) -> None:
+    view = await _feed_view(feed_id)
+    if view is None:
+        await cb.answer("Площадка удалена", show_alert=True)
+        return
+    text, markup = view
+    await safe_edit(cb, text, markup)
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "list"))
+async def cb_list(cb: CallbackQuery) -> None:
+    feeds = await _manageable_feeds(cb.from_user.id)
+    await safe_edit(cb, texts.PLACES_INTRO, kb.feeds_list_kb(feeds))
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "open"))
+async def cb_open(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    if await _load(cb, callback_data.id) is None:
+        return
+    await _refresh(cb, callback_data.id)
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "topics"))
+async def cb_topics(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    async with db.session() as s:
+        available = await repo.global_topics(s)
+        if feed.kind == "dm":
+            available += await repo.user_topics(s, feed.owner_id)
+        selected = set(await repo.feed_topic_ids(s, feed.id))
+    await safe_edit(
+        cb,
+        "🗂 <b>Темы выпуска</b>\n\nОтметьте темы, которые попадут в сводку.",
+        kb.feed_topics_kb(feed.id, available, selected),
+    )
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "ttog"))
+async def cb_topic_toggle(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    try:
+        topic_id = int(callback_data.val)
+    except ValueError:
+        await cb.answer()
+        return
+    async with db.session() as s:
+        await repo.toggle_feed_topic(s, feed.id, topic_id)
+        available = await repo.global_topics(s)
+        if feed.kind == "dm":
+            available += await repo.user_topics(s, feed.owner_id)
+        selected = set(await repo.feed_topic_ids(s, feed.id))
+        await s.commit()
+    await safe_edit(
+        cb,
+        "🗂 <b>Темы выпуска</b>\n\nОтметьте темы, которые попадут в сводку.",
+        kb.feed_topics_kb(feed.id, available, selected),
+    )
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "times"))
+async def cb_times(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    await safe_edit(cb, _times_text(feed), kb.feed_times_kb(feed))
+    await cb.answer()
+
+
+def _times_text(feed: Feed) -> str:
+    from ...config import settings
+
+    return (
+        "🕓 <b>Время выпуска</b>\n\n"
+        f"Часовой пояс: {settings.tz_name}\n"
+        "Можно задать несколько выпусков в день: добавьте нужные значения, "
+        "лишние снимите кнопкой 🗑."
+    )
+
+
+@router.callback_query(kb.FeedCb.filter(F.action.in_({"tadd", "tdel"})))
+async def cb_time_change(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    hhmm = parse_hhmm(callback_data.val)
+    if hhmm is None:
+        await cb.answer()
+        return
+    async with db.session() as s:
+        row = await repo.get_feed(s, feed.id)
+        if row is None:
+            await cb.answer("Площадка удалена", show_alert=True)
+            return
+        if callback_data.action == "tadd":
+            row.times = add_time(row.times, hhmm)
+        else:
+            updated = remove_time(row.times, hhmm)
+            if not updated:
+                await cb.answer("Оставьте хотя бы одно время", show_alert=True)
+                return
+            row.times = updated
+        await _reschedule(row)
+        await s.commit()
+        feed = row
+    await safe_edit(cb, _times_text(feed), kb.feed_times_kb(feed))
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "tcustom"))
+async def cb_time_custom(cb: CallbackQuery, callback_data: kb.FeedCb, state: FSMContext) -> None:
+    if await _load(cb, callback_data.id) is None:
+        return
+    await state.set_state(FeedFlow.custom_time)
+    await state.update_data(feed_id=callback_data.id)
+    await cb.message.answer(
+        "✍️ Пришлите время в формате ЧЧ:ММ — например <code>07:30</code>.",
+        reply_markup=kb.cancel_kb(),
+    )
+    await cb.answer()
+
+
+@router.message(FeedFlow.custom_time, F.text)
+async def got_custom_time(message: Message, state: FSMContext) -> None:
+    hhmm = parse_hhmm(message.text)
+    if hhmm is None:
+        await message.answer("Не похоже на время. Пример: <code>07:30</code>")
+        return
+    data = await state.get_data()
+    feed_id = int(data.get("feed_id") or 0)
+    await state.clear()
+    async with db.session() as s:
+        feed = await repo.get_feed(s, feed_id)
+        if feed is None:
+            await message.answer("Площадка удалена.")
+            return
+        if not await can_manage_feed(message.bot, message.from_user.id, feed):
+            await message.answer("⛔ Нет прав на эту площадку.")
+            return
+        feed.times = add_time(feed.times, hhmm)
+        await _reschedule(feed)
+        await s.commit()
+    await message.answer(
+        f"✅ Время {hhmm} добавлено.",
+        reply_markup=kb.main_menu(await is_admin(message.from_user.id)),
+    )
+    view = await _feed_view(feed_id)
+    if view:
+        text, markup = view
+        await message.answer(text, reply_markup=markup)
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "days"))
+async def cb_days(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    await safe_edit(cb, "📅 <b>Дни выпуска</b>", kb.feed_days_kb(feed))
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action.in_({"dtog", "dpreset"})))
+async def cb_days_change(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    async with db.session() as s:
+        row = await repo.get_feed(s, feed.id)
+        if row is None:
+            await cb.answer("Площадка удалена", show_alert=True)
+            return
+        if callback_data.action == "dpreset":
+            row.days = DAY_PRESETS.get(callback_data.val, row.days)
+        else:
+            days = {int(x) for x in row.days.split(",") if x != ""}
+            day = int(callback_data.val)
+            days.symmetric_difference_update({day})
+            if not days:
+                await cb.answer("Оставьте хотя бы один день", show_alert=True)
+                return
+            row.days = ",".join(str(d) for d in sorted(days))
+        await _reschedule(row)
+        await s.commit()
+        feed = row
+    await safe_edit(cb, "📅 <b>Дни выпуска</b>", kb.feed_days_kb(feed))
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "period"))
+async def cb_period(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    await safe_edit(
+        cb,
+        "⏱ <b>Период сбора</b>\n\nЗа сколько часов брать новости в выпуск.",
+        kb.feed_period_kb(feed),
+    )
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "setperiod"))
+async def cb_set_period(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    async with db.session() as s:
+        row = await repo.get_feed(s, feed.id)
+        if row is None:
+            return
+        value = int(callback_data.val or 0)
+        row.period_hours = value or None
+        await s.commit()
+        feed = row
+    await safe_edit(
+        cb,
+        "⏱ <b>Период сбора</b>\n\nЗа сколько часов брать новости в выпуск.",
+        kb.feed_period_kb(feed),
+    )
+    await cb.answer("Сохранено")
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "items"))
+async def cb_items(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    await safe_edit(
+        cb,
+        "🔢 <b>Новостей в теме</b>\n\nСколько новостей показывать в каждой теме.",
+        kb.feed_items_kb(feed),
+    )
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "setitems"))
+async def cb_set_items(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    async with db.session() as s:
+        row = await repo.get_feed(s, feed.id)
+        if row is None:
+            return
+        value = int(callback_data.val or 0)
+        row.items_per_topic = value or None
+        await s.commit()
+        feed = row
+    await safe_edit(
+        cb,
+        "🔢 <b>Новостей в теме</b>\n\nСколько новостей показывать в каждой теме.",
+        kb.feed_items_kb(feed),
+    )
+    await cb.answer("Сохранено")
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "toggle"))
+async def cb_toggle(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    async with db.session() as s:
+        row = await repo.get_feed(s, feed.id)
+        if row is None:
+            return
+        row.enabled = not row.enabled
+        await _reschedule(row)
+        await s.commit()
+        enabled = row.enabled
+    await _refresh(cb, callback_data.id)
+    await cb.answer("Включено" if enabled else "Выключено")
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "run"))
+async def cb_run(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    await cb.answer("Собираю выпуск…")
+    try:
+        count = await digest.publish(cb.bot, feed.id)
+    except Exception as e:
+        log.exception("Ручная публикация площадки %s не удалась", feed.id)
+        await cb.message.answer(f"⚠️ Не удалось опубликовать: {html.escape(str(e)[:200])}")
+        return
+    if not count:
+        async with db.session() as s:
+            topics = await repo.feed_topics(s, feed.id)
+        reason = (
+            "не выбрана ни одна тема"
+            if not topics
+            else f"за последние {digest.feed_period(feed)} ч. новых новостей нет"
+        )
+        await cb.message.answer(f"📭 Публиковать нечего: {reason}.")
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "del"))
+async def cb_delete(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    title = feed.chat_title or str(feed.chat_id)
+    await safe_edit(
+        cb,
+        f"Удалить площадку <b>{html.escape(title)}</b>?\nРасписание и темы будут потеряны.",
+        kb.feed_delete_kb(feed.id),
+    )
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "del_yes"))
+async def cb_delete_yes(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    async with db.session() as s:
+        await repo.delete_feed(s, feed.id)
+        await s.commit()
+    feeds = await _manageable_feeds(cb.from_user.id)
+    await safe_edit(cb, texts.PLACES_INTRO, kb.feeds_list_kb(feeds))
+    await cb.answer("Площадка удалена")

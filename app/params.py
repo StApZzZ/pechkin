@@ -18,6 +18,14 @@ from .db.models import Setting
 log = logging.getLogger(__name__)
 
 
+def _ai_default() -> bool:
+    """Импорт внутри функции: app.ai тянет config, а params — не должен
+    зависеть от порядка импортов на старте."""
+    from . import ai
+
+    return ai.any_available()
+
+
 @dataclass(frozen=True)
 class Spec:
     key: str
@@ -58,7 +66,7 @@ SPECS: tuple[Spec, ...] = (
          lambda: settings.digest_show_summary,
          "Строка-описание под заголовком новости в выпуске"),
     Spec("ai_enabled", "Использовать ИИ", "bool",
-         lambda: bool(settings.ai_api_key or settings.ai_base_url),
+         _ai_default,
          "Выкл. — классификация и суть только по ключевым словам"),
 )
 

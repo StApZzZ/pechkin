@@ -155,28 +155,39 @@ async def test_classify() -> None:
 
     items = [Item("Вышло ядро Linux 7.3", "релиз ядра"), Item("Новая LLM", "нейросети везде")]
 
-    async def fake_complete(system, user):
+    async def fake_chain(system, user, schema):
         return (
-            '```json\n[{"i":0,"topics":["t1"],"summary":"Релиз ядра","importance":5},'
-            '{"i":1,"topics":["t2","t404"],"summary":"Новая модель","importance":4}]\n```'
+            {"items": [
+                {"i": 0, "topics": ["t1"], "summary": "Релиз ядра", "importance": 5},
+                {"i": 1, "topics": ["t2", "t404"], "summary": "Новая модель", "importance": 4},
+            ]},
+            "codex_cli",
         )
 
-    async def broken_complete(system, user):
-        raise RuntimeError("provider down")
+    async def broken_chain(system, user, schema):
+        raise ai.AIError("не отработал ни один ИИ-провайдер")
 
-    original_complete, original_configured = ai.complete, ai.configured
+    original_complete = ai.complete_json
+    original_available = ai.any_available
     await params.set_value("ai_enabled", True)
-    ai.complete, ai.configured = fake_complete, lambda: True
+    ai.complete_json, ai.any_available = fake_chain, lambda: True
+    classify.ai = ai
     verdicts = await classify.classify_batch(items, topics)
     check("ИИ: темы разобраны", [v.topic_ids for v in verdicts] == [[1], [2]])
     check("ИИ: неизвестный slug отброшен", verdicts[1].topic_ids == [2])
     check("ИИ: суть и важность", verdicts[0].summary == "Релиз ядра" and verdicts[0].importance == 5)
 
-    ai.complete = broken_complete
+    ai.complete_json = broken_chain
     verdicts = await classify.classify_batch(items, topics)
-    check("сбой ИИ → ключевые слова", [v.topic_ids for v in verdicts] == [[1], [2]])
-    ai.complete, ai.configured = original_complete, original_configured
+    check("отказ цепочки → ключевые слова", [v.topic_ids for v in verdicts] == [[1], [2]])
+    ai.complete_json, ai.any_available = original_complete, original_available
     await params.reset("ai_enabled")
+
+    strict = ai.cli.strict_schema(classify.SCHEMA)
+    check("схема приведена к strict",
+          strict["additionalProperties"] is False and strict["required"] == ["items"])
+    chain = [name for name, _ in ai.chain_status()]
+    check("цепочка провайдеров читается из AI_CHAIN", chain == ["codex_cli", "api"], ", ".join(chain))
 
     hit = classify.match_by_keywords("He said nothing", "just aid and mermaid", topics)
     check("нет ложных срабатываний внутри слов", hit.topic_ids == [])

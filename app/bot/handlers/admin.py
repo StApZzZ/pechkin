@@ -776,8 +776,8 @@ async def cb_stats(cb: CallbackQuery) -> None:
         f"Пользователи: {data['users']}",
         "",
         (
-            f"ИИ: {'вкл' if params.get_bool('ai_enabled') and ai.configured() else 'выкл'} "
-            f"({html.escape(settings.ai_provider)}/{html.escape(ai.current_model())})"
+            f"ИИ: {'вкл' if params.get_bool('ai_enabled') else 'выкл'} · "
+            f"{html.escape(ai.describe())}"
         ),
     ]
     await safe_edit(cb, "\n".join(lines), kb.admin_back_kb())

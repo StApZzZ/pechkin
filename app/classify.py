@@ -3,7 +3,6 @@
 Основной путь — ИИ: одна пачка новостей за запрос, ответ JSON.
 Запасной — ключевые слова темы (работает без ключа ИИ и когда провайдер лёг).
 """
-import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -18,6 +17,26 @@ SYSTEM_PROMPT = (
     "Ты раскладываешь каждую новость по темам, пишешь её суть одной фразой "
     "по-русски и оцениваешь важность. Отвечаешь строго JSON без пояснений."
 )
+
+# Схема ответа: codex требует её файлом (--output-schema), HTTP API получает
+# текстом в системном промпте — так одна и та же форма ответа работает у всех.
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "i": {"type": "integer"},
+                    "topics": {"type": "array", "items": {"type": "string"}},
+                    "summary": {"type": "string"},
+                    "importance": {"type": "integer"},
+                },
+            },
+        }
+    },
+}
 
 _WORD_EDGE = r"(?<![0-9a-zA-Zа-яёА-ЯЁ])"
 MAX_FALLBACK_TOPICS = 2  # сколько тем максимум даёт разбор по ключевым словам
@@ -101,10 +120,10 @@ def _build_prompt(items, topics: list[Topic]) -> str:
         body = " ".join((item.body or "").split())[:600]
         lines.append(f"[{idx}] {item.title}\n{body}")
     lines.append(
-        "\nВерни JSON-массив, по объекту на каждую новость:\n"
-        '{"i": <номер новости>, "topics": ["t<id>", ...], '
+        "\nВерни объект с полем items — по элементу на каждую новость:\n"
+        '{"items": [{"i": <номер новости>, "topics": ["t<id>", ...], '
         '"summary": "<суть одной фразой по-русски, до 180 символов>", '
-        '"importance": <1..5>}\n'
+        '"importance": <1..5>}]}\n'
         "Правила: в topics только идентификаторы из списка тем (можно несколько "
         "или пустой массив, если ни одна тема не подходит); importance — "
         "значимость новости для ИТ-специалиста (5 — крупное событие, "
@@ -114,34 +133,26 @@ def _build_prompt(items, topics: list[Topic]) -> str:
     return "\n".join(lines)
 
 
-def _extract_json(raw: str):
-    raw = raw.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```", 2)[1]
-        raw = raw.split("\n", 1)[1] if "\n" in raw else raw
-    start, end = raw.find("["), raw.rfind("]")
-    if start == -1 or end == -1:
-        raise ValueError("в ответе нет JSON-массива")
-    return json.loads(raw[start : end + 1])
-
-
 async def classify_batch(items, topics: list[Topic]) -> list[Verdict]:
     """Раскладывает пачку новостей. Всегда возвращает по вердикту на новость."""
     fallback = [match_by_keywords(i.title, i.body, topics) for i in items]
     if not items or not topics:
         return fallback
-    if not params.get_bool("ai_enabled") or not ai.configured():
+    if not params.get_bool("ai_enabled") or not ai.any_available():
         return fallback
     try:
-        raw = await ai.complete(SYSTEM_PROMPT, _build_prompt(items, topics))
-        data = _extract_json(raw)
+        data, provider = await ai.complete_json(
+            SYSTEM_PROMPT, _build_prompt(items, topics), SCHEMA
+        )
     except Exception as e:
         log.warning("ИИ-классификация не удалась (%s), работаю по ключевым словам", e)
         return fallback
+    log.info("Разбор %s новостей выполнил провайдер %s", len(items), provider)
 
     known = {f"t{t.id}": t.id for t in topics}
     verdicts = list(fallback)
-    for entry in data if isinstance(data, list) else []:
+    entries = data.get("items") if isinstance(data, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
         try:

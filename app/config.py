@@ -35,7 +35,24 @@ class Settings(BaseSettings):
     # --- База данных ---
     database_url: str = "postgresql+asyncpg://pechkin:pechkin@db:5432/pechkin"
 
-    # --- ИИ-провайдер ---
+    # --- ИИ: цепочка провайдеров ---
+    # Сначала подписочный CLI на сервере, HTTP API — запасной путь за деньги.
+    ai_chain: str = "codex_cli,api"
+    ai_timeout: float = 300.0
+    ai_concurrency: int = 1
+
+    # Codex CLI (подписка ChatGPT, `codex login --device-auth` на сервере)
+    codex_bin: str = "codex"
+    codex_home: str = ""     # каталог авторизации; пусто = ~/.codex
+    codex_model: str = ""
+    # Включает биллинг по API-ключу вместо подписки — осознанный переход
+    codex_use_api_key: bool = False
+    # Песочница агента: read-only | workspace-write | danger-full-access
+    codex_sandbox: str = "read-only"
+    # Куда класть временные каталоги запусков CLI
+    work_dir: str = "/tmp/pechkin-work"
+
+    # --- ИИ: запасной путь через HTTP API ---
     # openai | gemini | anthropic | qwen | deepseek | selfhosted
     ai_provider: str = "openai"
     ai_api_key: str = ""
@@ -69,6 +86,10 @@ class Settings(BaseSettings):
     @property
     def initial_admins(self) -> set[int]:
         return _ids(self.admin_ids)
+
+    @property
+    def ai_providers(self) -> list[str]:
+        return [p.strip() for p in self.ai_chain.split(",") if p.strip()]
 
 
 settings = Settings()

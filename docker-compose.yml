@@ -17,9 +17,16 @@ services:
       retries: 10
 
   bot:
-    build: .
+    build:
+      context: .
+      args:
+        CODEX_VERSION: ${CODEX_VERSION:-rust-v0.148.0}
     restart: unless-stopped
     env_file: .env
+    volumes:
+      # Авторизация Codex: живёт на хосте, переживает пересборку контейнера.
+      # Каталог заводит scripts/codex_login.sh — он же выставляет владельца.
+      - ${CODEX_STATE_DIR:-/var/lib/pechkin/codex}:/state/codex
     logging:
       driver: json-file
       options:

@@ -31,6 +31,7 @@ MENU_TEXTS = {
 
 TIME_PRESETS = ["07:00", "08:00", "09:00", "10:00", "12:00", "15:00", "18:00", "21:00"]
 PERIOD_PRESETS = [6, 12, 24, 48, 72]
+LANGUAGE_PRESETS = ["русский", "английский", "немецкий", "испанский"]
 ITEMS_PRESETS = [1, 2, 3, 5, 7, 10]
 
 
@@ -261,13 +262,14 @@ def feed_card_kb(feed: Feed, with_back: bool = True) -> InlineKeyboardMarkup:
     b.button(text="📅 Дни", callback_data=FeedCb(action="days", id=feed.id))
     b.button(text="⏱ Период", callback_data=FeedCb(action="period", id=feed.id))
     b.button(text="🔢 Новостей в теме", callback_data=FeedCb(action="items", id=feed.id))
+    b.button(text="🌐 Язык", callback_data=FeedCb(action="lang", id=feed.id))
     b.button(text="▶️ Опубликовать сейчас", callback_data=FeedCb(action="run", id=feed.id))
     b.button(
         text="⏸ Выключить" if feed.enabled else "✅ Включить",
         callback_data=FeedCb(action="toggle", id=feed.id),
     )
     b.button(text="🗑 Удалить", callback_data=FeedCb(action="del", id=feed.id))
-    b.adjust(2, 2, 1, 2)
+    b.adjust(2, 2, 2, 1, 2)
     if with_back and feed.kind != "dm":
         b.row(
             InlineKeyboardButton(
@@ -389,6 +391,35 @@ def feed_items_kb(feed: Feed) -> InlineKeyboardMarkup:
         InlineKeyboardButton(
             text="◀️ Назад", callback_data=FeedCb(action="open", id=feed.id).pack()
         )
+    )
+    return b.as_markup()
+
+
+def feed_language_kb(feed: Feed) -> InlineKeyboardMarkup:
+    current = (feed.language or "").casefold()
+    b = InlineKeyboardBuilder()
+    for lang in LANGUAGE_PRESETS:
+        mark = "✅ " if current == lang.casefold() else ""
+        b.button(
+            text=f"{mark}{lang.capitalize()}",
+            callback_data=FeedCb(action="setlang", id=feed.id, val=lang),
+        )
+    b.adjust(2)
+    b.row(
+        InlineKeyboardButton(
+            text=("✅ " if feed.language is None else "")
+            + f"Как в настройках ({params.get_str('summary_language')})",
+            callback_data=FeedCb(action="setlang", id=feed.id, val="-").pack(),
+        )
+    )
+    b.row(
+        InlineKeyboardButton(
+            text="✍️ Другой язык",
+            callback_data=FeedCb(action="langcustom", id=feed.id).pack(),
+        ),
+        InlineKeyboardButton(
+            text="◀️ Назад", callback_data=FeedCb(action="open", id=feed.id).pack()
+        ),
     )
     return b.as_markup()
 

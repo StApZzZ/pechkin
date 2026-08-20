@@ -11,7 +11,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
 )
 
-from . import db, params
+from . import classify, db, params
 from .config import settings
 from .db import repo
 from .db.models import Feed, NewsItem, Topic
@@ -50,6 +50,10 @@ def feed_period(feed: Feed) -> int:
 
 def feed_items_per_topic(feed: Feed) -> int:
     return feed.items_per_topic or params.get_int("items_per_topic")
+
+
+def feed_language(feed: Feed) -> str:
+    return feed.language or params.get_str("summary_language")
 
 
 def feed_header(feed: Feed) -> str:
@@ -92,15 +96,18 @@ async def collect_blocks(
     return blocks
 
 
-def render_block(block: Block, show_summary: bool) -> str:
+def render_block(
+    block: Block, show_summary: bool, summaries: dict[int, str] | None = None
+) -> str:
     lines = [f"{block.topic.emoji} <b>{html.escape(block.topic.title)}</b>".strip()]
     for n, item in enumerate(block.items, 1):
         title = html.escape(_clip(item.title))
         url = html.escape(item.url, quote=True)
         source = html.escape(_clip(item.source_title, 40))
         lines.append(f"{n}. <a href=\"{url}\">{title}</a>" + (f" · <i>{source}</i>" if source else ""))
-        if show_summary and item.summary:
-            lines.append(f"    {html.escape(_clip(item.summary, 220))}")
+        summary = (summaries or {}).get(item.id, item.summary)
+        if show_summary and summary:
+            lines.append(f"    {html.escape(_clip(summary, 220))}")
     if not block.items:
         lines.append("    новых новостей нет")
     lines.append(f"    └ Всего новостей: {block.total}")
@@ -113,6 +120,7 @@ def render(
     footer: str,
     period_hours: int,
     show_summary: bool = True,
+    summaries: dict[int, str] | None = None,
 ) -> list[str]:
     """Собирает выпуск и режет его на сообщения по границам тем."""
     head = (
@@ -125,7 +133,7 @@ def render(
     pages: list[str] = []
     current = head
     for block in blocks:
-        chunk = render_block(block, show_summary)
+        chunk = render_block(block, show_summary, summaries)
         candidate = current + "\n\n" + chunk
         if len(candidate) > PAGE_LIMIT and current != head:
             pages.append(current)
@@ -155,9 +163,29 @@ async def build_for_feed(feed: Feed, skip_sent: bool = True) -> tuple[list[str],
         feed_footer(feed),
         period,
         params.get_bool("digest_show_summary"),
+        await _localized_summaries(feed, blocks),
     )
     used = [item.id for b in blocks for item in b.items]
     return pages, used
+
+
+async def _localized_summaries(
+    feed: Feed, blocks: list[Block]
+) -> dict[int, str] | None:
+    """Описания на языке площадки.
+
+    Суть новости пишется один раз при разборе и общая для всех выпусков, так
+    что площадке с другим языком её нужно перевести — один запрос к ИИ на весь
+    выпуск. Совпадает язык — ничего не делаем.
+    """
+    language = feed_language(feed)
+    if language.strip().casefold() == params.get_str("summary_language").strip().casefold():
+        return None
+    items = [item for block in blocks for item in block.items if item.summary]
+    if not items:
+        return None
+    translated = await classify.translate([i.summary for i in items], language)
+    return {item.id: text for item, text in zip(items, translated)}
 
 
 async def send_pages(bot: Bot, chat_id: int, pages: list[str]) -> None:

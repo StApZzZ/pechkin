@@ -57,6 +57,10 @@ SPECS: tuple[Spec, ...] = (
          lambda: settings.ai_batch_size, "", 1, 50),
     Spec("sent_history_days", "Хранить историю отправок, дней", "int",
          lambda: settings.sent_history_days, "", 1, 365),
+    Spec("summary_language", "Язык саммари", "str",
+         lambda: settings.summary_language,
+         "На каком языке ИИ пишет суть новостей. У площадки язык можно "
+         "переопределить в её карточке"),
     Spec("digest_header", "Заголовок выпуска", "str",
          lambda: settings.digest_header, "Шапка сводки"),
     Spec("digest_footer", "Подпись выпуска", "str",

@@ -217,7 +217,8 @@ def test_keyboards() -> None:
         kb.my_topics_kb(topics[1:], True), kb.confirm_topic_delete_kb(2), kb.request_kb(1),
         kb.feeds_list_kb([feed]), kb.feed_card_kb(feed), kb.feed_topics_kb(1, topics, {1}),
         kb.feed_times_kb(feed), kb.feed_days_kb(feed), kb.feed_period_kb(feed),
-        kb.feed_items_kb(feed), kb.feed_delete_kb(1), kb.admin_menu_kb(2, True),
+        kb.feed_items_kb(feed), kb.feed_language_kb(feed), kb.feed_delete_kb(1),
+        kb.admin_menu_kb(2, True),
         kb.admin_back_kb(), kb.admin_topics_kb(topics), kb.admin_topic_kb(topics[0]),
         kb.admin_topic_delete_kb(1), kb.admin_sources_kb([source]), kb.admin_source_kb(source),
         kb.admin_source_delete_kb(1), kb.admin_params_kb(), kb.param_kb("digest_period_hours"),
@@ -228,8 +229,26 @@ def test_keyboards() -> None:
         for markup in markups if hasattr(markup, "inline_keyboard")
         for row in markup.inline_keyboard for button in row
     ]
-    check(f"собрано клавиатур: {len(markups)}", len(markups) == 29)
+    check(f"собрано клавиатур: {len(markups)}", len(markups) == 30)
     check("callback_data влезает в 64 байта", max(len(p.encode()) for p in payloads) <= 64)
+
+
+async def test_language() -> None:
+    print("\n🌐 Язык саммари")
+    from app import digest
+    from app.db.models import Feed as FeedModel
+
+    check("общий язык по умолчанию — русский", params.get_str("summary_language") == "русский")
+    feed = FeedModel(id=1, chat_id=-100, kind="chat", owner_id=1, times="09:00",
+                     days="0,1,2,3,4,5,6", enabled=True, language=None)
+    check("площадка без своего языка берёт общий", digest.feed_language(feed) == "русский")
+    feed.language = "английский"
+    check("свой язык площадки перебивает общий", digest.feed_language(feed) == "английский")
+    await params.set_value("ai_enabled", False)
+    kept = await classify.translate(["Вышло ядро Linux"], "английский")
+    check("ИИ выключен — перевод не ломает выпуск", kept == ["Вышло ядро Linux"])
+    await params.reset("ai_enabled")
+    check("язык попал в промпт разбора", "русский" in classify.system_prompt())
 
 
 async def test_handlers() -> None:
@@ -293,6 +312,15 @@ async def test_handlers() -> None:
     check("дни — будни", dm_feed.days == "0,1,2,3,4")
     check("следующий выпуск пересчитан", dm_feed.next_run_at is not None)
 
+    await feed_update(callback_update(f"f|setlang|{dm_feed.id}|английский"))
+    async with db.session() as s:
+        dm_feed = await repo.get_feed(s, dm_feed.id)
+    check("язык площадки меняется из лички", dm_feed.language == "английский")
+    await feed_update(callback_update(f"f|setlang|{dm_feed.id}|-"))
+    async with db.session() as s:
+        dm_feed = await repo.get_feed(s, dm_feed.id)
+    check("язык возвращается к общему", dm_feed.language is None)
+
     out = await feed_update(
         message_update("", chat_shared=ChatShared(request_id=1, chat_id=-1009999, title="Мой канал"))
     )
@@ -347,6 +375,7 @@ async def main() -> int:
     await test_classify()
     await test_params()
     test_keyboards()
+    await test_language()
     await test_handlers()
 
     print("\n" + ("💥 Провалено: " + ", ".join(failures) if failures else "✅ Все проверки пройдены"))

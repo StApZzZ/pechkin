@@ -21,10 +21,11 @@ async def init(database_url: str) -> None:
     global _engine, _session_factory
     _engine = create_async_engine(database_url, pool_pre_ping=True)
     _session_factory = async_sessionmaker(_engine, expire_on_commit=False)
-    from . import models  # noqa: F401  — регистрация моделей в metadata
+    from . import migrate, models  # noqa: F401  — регистрация моделей в metadata
 
     async with _engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(migrate.apply)
 
 
 @asynccontextmanager

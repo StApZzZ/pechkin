@@ -12,7 +12,8 @@ class FeedFlow(StatesGroup):
     """Настройка площадки. В FSM-данных лежит feed_id."""
 
     add_place = State()   # ждём выбор чата кнопкой либо ID чата текстом
-    custom_time = State()  # ввод своего времени ЧЧ:ММ
+    custom_time = State()      # ввод своего времени ЧЧ:ММ
+    custom_language = State()  # ввод своего языка саммари
 
 
 class AdminFlow(StatesGroup):

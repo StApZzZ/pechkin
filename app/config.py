@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     max_items_per_source: int = 40
     news_page_size: int = 5
     ai_batch_size: int = 15
+    summary_language: str = "русский"
     digest_header: str = "Топ тем"
     digest_footer: str = "Для изучения всех новостей можно перейти в @{bot}"
     digest_show_summary: bool = True

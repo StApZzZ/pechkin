@@ -10,7 +10,7 @@ from .. import db, params
 from ..config import settings
 from ..db import repo
 from ..db.models import Feed, NewsItem, Topic
-from ..digest import feed_items_per_topic, feed_period
+from ..digest import feed_items_per_topic, feed_language, feed_period
 from ..timeutil import fmt_local, humanize_days, parse_times
 
 log = logging.getLogger(__name__)
@@ -93,6 +93,8 @@ def feed_card_text(feed: Feed, topics: list[Topic]) -> str:
             f"⏱ Период: {feed_period(feed)} ч.{period_note} · "
             f"🔢 Новостей в теме: {feed_items_per_topic(feed)}{items_note}"
         ),
+        f"🌐 Язык саммари: {html.escape(feed_language(feed))}"
+        + ("" if feed.language else " (общий)"),
         f"Статус: {'✅ включена' if feed.enabled else '⏸ выключена'}",
         f"Следующий выпуск: {fmt_local(feed.next_run_at) if feed.enabled else '—'}",
         f"Последний выпуск: {fmt_local(feed.last_run_at)}",

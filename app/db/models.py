@@ -151,6 +151,7 @@ class Feed(Base):
     items_per_topic: Mapped[int | None] = mapped_column(Integer)   # None = общий параметр
     header: Mapped[str | None] = mapped_column(String(128))        # None = общий параметр
     footer: Mapped[str | None] = mapped_column(Text)               # None = общий параметр
+    language: Mapped[str | None] = mapped_column(String(32))       # None = общий параметр
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

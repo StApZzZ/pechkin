@@ -8,7 +8,7 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 
-from ... import db, digest
+from ... import db, digest, params
 from ...db import repo
 from ...db.models import Feed
 from ...timeutil import DAY_PRESETS, add_time, compute_next_run, parse_hhmm, remove_time
@@ -528,6 +528,89 @@ async def cb_set_items(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
         kb.feed_items_kb(feed),
     )
     await cb.answer("Сохранено")
+
+
+LANGUAGE_INTRO = (
+    "🌐 <b>Язык саммари</b>\n\n"
+    "На этом языке ИИ пишет суть новостей в выпуске. Заголовки остаются "
+    "как у источника — по ссылке открывается оригинал.\n\n"
+    "Общий язык бота: <b>{common}</b>."
+)
+
+
+def _language_text() -> str:
+    return LANGUAGE_INTRO.format(common=html.escape(params.get_str("summary_language")))
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "lang"))
+async def cb_language(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    await safe_edit(cb, _language_text(), kb.feed_language_kb(feed))
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "setlang"))
+async def cb_set_language(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    async with db.session() as s:
+        row = await repo.get_feed(s, feed.id)
+        if row is None:
+            return
+        # «-» — вернуться к общему языку бота
+        row.language = None if callback_data.val == "-" else callback_data.val[:32]
+        await s.commit()
+        feed = row
+    await safe_edit(cb, _language_text(), kb.feed_language_kb(feed))
+    await cb.answer("Сохранено")
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "langcustom"))
+async def cb_language_custom(
+    cb: CallbackQuery, callback_data: kb.FeedCb, state: FSMContext
+) -> None:
+    if await _load(cb, callback_data.id) is None:
+        return
+    await state.set_state(FeedFlow.custom_language)
+    await state.update_data(feed_id=callback_data.id)
+    await cb.message.answer(
+        "✍️ Пришлите название языка одним словом — например "
+        "<code>казахский</code> или <code>португальский</code>.",
+        reply_markup=kb.cancel_kb(),
+    )
+    await cb.answer()
+
+
+@router.message(FeedFlow.custom_language, F.text)
+async def got_custom_language(message: Message, state: FSMContext) -> None:
+    language = " ".join(message.text.split())[:32]
+    if len(language) < 2:
+        await message.answer("Слишком короткое название языка, попробуйте ещё раз.")
+        return
+    data = await state.get_data()
+    feed_id = int(data.get("feed_id") or 0)
+    await state.clear()
+    async with db.session() as s:
+        feed = await repo.get_feed(s, feed_id)
+        if feed is None:
+            await message.answer("Площадка удалена.")
+            return
+        if not await can_manage_feed(message.bot, message.from_user.id, feed):
+            await message.answer("⛔ Нет прав на эту площадку.")
+            return
+        feed.language = language
+        await s.commit()
+    await message.answer(
+        f"✅ Язык саммари: <b>{html.escape(language)}</b>.",
+        reply_markup=kb.main_menu(await is_admin(message.from_user.id)),
+    )
+    view = await _feed_view(feed_id)
+    if view:
+        text, markup = view
+        await message.answer(text, reply_markup=markup)
 
 
 @router.callback_query(kb.FeedCb.filter(F.action == "toggle"))

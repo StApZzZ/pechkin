@@ -12,11 +12,13 @@ from .db.models import Topic
 
 log = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = (
-    "Ты — редактор ленты ИТ-новостей. Тебе дают список тем и список новостей. "
-    "Ты раскладываешь каждую новость по темам, пишешь её суть одной фразой "
-    "по-русски и оцениваешь важность. Отвечаешь строго JSON без пояснений."
-)
+def system_prompt() -> str:
+    return (
+        "Ты — редактор ленты ИТ-новостей. Тебе дают список тем и список новостей. "
+        "Ты раскладываешь каждую новость по темам, пишешь её суть одной фразой "
+        f"на языке «{params.get_str('summary_language')}» и оцениваешь важность. "
+        "Отвечаешь строго JSON без пояснений."
+    )
 
 # Схема ответа: codex требует её файлом (--output-schema), HTTP API получает
 # текстом в системном промпте — так одна и та же форма ответа работает у всех.
@@ -120,9 +122,11 @@ def _build_prompt(items, topics: list[Topic]) -> str:
         body = " ".join((item.body or "").split())[:600]
         lines.append(f"[{idx}] {item.title}\n{body}")
     lines.append(
+        f"\nСуть пиши на языке «{params.get_str('summary_language')}» "
+        "независимо от языка исходной новости."
         "\nВерни объект с полем items — по элементу на каждую новость:\n"
         '{"items": [{"i": <номер новости>, "topics": ["t<id>", ...], '
-        '"summary": "<суть одной фразой по-русски, до 180 символов>", '
+        '"summary": "<суть одной фразой, до 180 символов>", '
         '"importance": <1..5>}]}\n'
         "Правила: в topics только идентификаторы из списка тем (можно несколько "
         "или пустой массив, если ни одна тема не подходит); importance — "
@@ -142,7 +146,7 @@ async def classify_batch(items, topics: list[Topic]) -> list[Verdict]:
         return fallback
     try:
         data, provider = await ai.complete_json(
-            SYSTEM_PROMPT, _build_prompt(items, topics), SCHEMA
+            system_prompt(), _build_prompt(items, topics), SCHEMA
         )
     except Exception as e:
         log.warning("ИИ-классификация не удалась (%s), работаю по ключевым словам", e)
@@ -177,3 +181,66 @@ async def classify_batch(items, topics: list[Topic]) -> list[Verdict]:
             importance=min(5, max(1, importance)),
         )
     return verdicts
+
+
+# --- Перевод готовых описаний ---
+
+TRANSLATE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "i": {"type": "integer"},
+                    "text": {"type": "string"},
+                },
+            },
+        }
+    },
+}
+
+TRANSLATE_SYSTEM = (
+    "Ты — переводчик новостного дайджеста. Тебе дают короткие описания новостей. "
+    "Ты переводишь каждое на указанный язык, сохраняя смысл, названия продуктов, "
+    "версии и имена собственные. Отвечаешь строго JSON без пояснений."
+)
+
+
+async def translate(texts: list[str], language: str) -> list[str]:
+    """Переводит описания на нужный язык.
+
+    Нужен площадкам, у которых язык отличается от общего: сами описания пишутся
+    один раз при разборе новости и делятся между всеми выпусками. При отказе ИИ
+    возвращаются исходные строки — выпуск важнее языка.
+    """
+    if not texts or not params.get_bool("ai_enabled") or not ai.any_available():
+        return texts
+    numbered = "\n".join(f"[{i}] {text}" for i, text in enumerate(texts) if text.strip())
+    if not numbered:
+        return texts
+    user = (
+        f"Язык перевода: «{language}».\n\nОписания:\n{numbered}\n\n"
+        'Верни объект с полем items — по элементу на каждое описание: '
+        '{"items": [{"i": <номер>, "text": "<перевод>"}]}'
+    )
+    try:
+        data, provider = await ai.complete_json(TRANSLATE_SYSTEM, user, TRANSLATE_SCHEMA)
+    except Exception as e:
+        log.warning("Перевод на «%s» не удался (%s), оставляю как есть", language, e)
+        return texts
+    out = list(texts)
+    entries = data.get("items") if isinstance(data, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            idx = int(entry.get("i"))
+        except (TypeError, ValueError):
+            continue
+        text = str(entry.get("text") or "").strip()
+        if 0 <= idx < len(out) and text:
+            out[idx] = short_summary(text, 220)
+    log.info("Перевод %s описаний на «%s» выполнил провайдер %s", len(texts), language, provider)
+    return out

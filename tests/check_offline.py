@@ -30,6 +30,7 @@ from aiogram.fsm.storage.memory import MemoryStorage  # noqa: E402
 from aiogram.types import (  # noqa: E402
     CallbackQuery,
     Chat,
+    ChatMemberMember,
     ChatMemberOwner,
     ChatShared,
     Message,
@@ -50,6 +51,8 @@ GROUP = -1001234567890
 
 failures: list[str] = []
 sent: list[tuple[str, int, str]] = []
+deleted: list[tuple[int, int]] = []
+alerts: list[str] = []
 
 
 def check(name: str, condition: bool, detail: str = "") -> None:
@@ -68,6 +71,7 @@ class FakeSession(BaseSession):
         yield b""
 
     fail_thread: int | None = None  # топик, который «не найден»
+    chat_admins: set[int] = {SUPER, TESTADMIN}  # админы чата глазами Telegram
 
     async def make_request(self, bot, method, timeout=None):
         name = type(method).__name__
@@ -91,11 +95,17 @@ class FakeSession(BaseSession):
                 text=payload.get("text", ""),
             )
         if name == "GetChatMember":
-            return ChatMemberOwner(
-                user=TgUser(id=payload["user_id"], is_bot=False, first_name="U"),
-                status="creator",
-                is_anonymous=False,
-            )
+            user = TgUser(id=payload["user_id"], is_bot=False, first_name="U")
+            if payload["user_id"] in self.chat_admins:
+                return ChatMemberOwner(user=user, status="creator", is_anonymous=False)
+            return ChatMemberMember(user=user, status="member")
+        if name == "DeleteMessage":
+            deleted.append((payload["chat_id"], payload["message_id"]))
+            return True
+        if name == "AnswerCallbackQuery":
+            if payload.get("text"):
+                alerts.append(payload["text"])
+            return True
         if name == "GetChat":
             return Chat.model_construct(id=payload["chat_id"], type="channel", title="Канал")
         return True
@@ -235,14 +245,14 @@ def test_keyboards() -> None:
         kb.admin_back_kb(), kb.admin_topics_kb(topics), kb.admin_topic_kb(topics[0]),
         kb.admin_topic_delete_kb(1), kb.admin_sources_kb([source]), kb.admin_source_kb(source),
         kb.admin_source_delete_kb(1), kb.admin_params_kb(), kb.param_kb("digest_period_hours"),
-        kb.param_kb("ai_enabled"), kb.admin_admins_kb([]), kb.admin_feeds_kb([feed]),
+        kb.param_kb("ai_enabled"), kb.admin_feeds_kb([feed]),
     ]
     payloads = [
         button.callback_data or ""
         for markup in markups if hasattr(markup, "inline_keyboard")
         for row in markup.inline_keyboard for button in row
     ]
-    check(f"собрано клавиатур: {len(markups)}", len(markups) == 31)
+    check(f"собрано клавиатур: {len(markups)}", len(markups) == 30)
     check("callback_data влезает в 64 байта", max(len(p.encode()) for p in payloads) <= 64)
 
 
@@ -423,11 +433,9 @@ async def test_handlers() -> None:
     check("параметр изменён из бота", params.get_int("items_per_topic") == 5)
     await params.reset("items_per_topic")
 
-    await feed_update(callback_update("a:aadd:0:0"))
-    await feed_update(message_update(str(TESTADMIN)))
-    async with db.session() as s:
-        admins = {u.id for u in await repo.admin_users(s)}
-    check("супер-админ выдал права", TESTADMIN in admins)
+    out = await feed_update(callback_update("a:admins:0:0"))
+    check("супер-админы перечислены из .env",
+          any("SUPER_ADMIN_IDS" in text and str(SUPER) in text for text in out))
 
     out = await feed_update(message_update("/sources"))
     check("/sources открывает список источников", any("Источники" in t for t in out))
@@ -435,15 +443,64 @@ async def test_handlers() -> None:
     check("/addsource без адреса просит адрес", any("адрес источника" in t for t in out))
     await feed_update(message_update("✖️ Отмена"))
     out = await feed_update(message_update("/sources", uid=999))
-    check("посторонний источники не трогает", any("только администраторам" in t for t in out))
+    check("посторонний источники не трогает", any("супер-админам" in t for t in out))
 
     out = await feed_update(message_update("ℹ️ Помощь"))
     check("в справке админа есть /addsource", any("/addsource" in t for t in out))
 
     out = await feed_update(message_update("⚙️ Админка", uid=999))
-    check("посторонний в админку не попадает", any("только администраторам" in t for t in out))
-    out = await feed_update(callback_update("a:admins:0:0", uid=TESTADMIN))
-    check("обычный админ не правит админов", not any("Супер-админ" in t for t in out))
+    check("посторонний в админку не попадает", any("супер-админам" in t for t in out))
+    out = await feed_update(message_update("⚙️ Админка", uid=TESTADMIN))
+    check("админ чата в админку бота не попадает", any("супер-админам" in t for t in out))
+
+    # --- права на площадку: распоряжается тот, кто подключил бота ---
+    # площадку группы увёл тест переезда — подключаем заново от имени TESTADMIN
+    await feed_update(message_update("/setup", uid=TESTADMIN, chat_id=GROUP,
+                                     chat_type="supergroup"))
+    async with db.session() as s:
+        group_feed = await repo.feed_for_chat(s, GROUP)
+    alerts.clear()
+    before = len(sent)
+    await feed_update(callback_update(f"f|open|{group_feed.id}|", uid=TESTADMIN))
+    check("владелец площадки её открывает", len(sent) > before)
+
+    alerts.clear()
+    before = len(sent)
+    await feed_update(callback_update(f"f|toggle|{group_feed.id}|", uid=999))
+    check("посторонний площадку не трогает",
+          len(sent) == before and any("распоряжается" in a for a in alerts),
+          "; ".join(alerts)[:80])
+
+    before = len(sent)
+    await feed_update(callback_update(f"f|open|{group_feed.id}|", uid=SUPER))
+    check("супер-админ распоряжается любой площадкой", len(sent) > before)
+
+    # --- /setup от неадмина: ни ответа в чат, ни следа от команды ---
+    deleted.clear()
+    before = len(sent)
+    await feed_update(message_update("/setup", uid=999, chat_id=GROUP, chat_type="supergroup"))
+    replies = sent[before:]
+    check("на /setup от неадмина в чат ничего не уходит",
+          all(chat != GROUP for _, chat, _ in replies),
+          f"адресаты: {[c for _, c, _ in replies]}")
+    check("сообщение неадмина стирается", any(chat == GROUP for chat, _ in deleted))
+    check("отказ объясняется в личке",
+          any(chat == 999 and "администратор чата" in text for _, chat, text in replies))
+
+    # --- /setup от другого админа чата: настройки остаются у владельца ---
+    OTHER_ADMIN = 777
+    session.chat_admins.add(OTHER_ADMIN)
+    before = len(sent)
+    await feed_update(message_update("/setup", uid=OTHER_ADMIN, chat_id=GROUP,
+                                     chat_type="supergroup", message_thread_id=5,
+                                     is_topic_message=True))
+    replies = sent[before:]
+    async with db.session() as s:
+        group_feed = await repo.feed_for_chat(s, GROUP)
+    check("чужой админ не перенастраивает площадку", group_feed.thread_id != 5)
+    check("ему в личке сказано, к кому идти",
+          any(chat == OTHER_ADMIN and "подключил" in text for _, chat, text in replies))
+    session.chat_admins.discard(OTHER_ADMIN)
     await test_publish_to_topic(bot, session)
     await bot.session.close()
 

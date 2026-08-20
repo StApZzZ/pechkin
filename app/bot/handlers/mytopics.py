@@ -13,7 +13,7 @@ from ...db import repo
 from ...seed import unique_slug
 from .. import keyboards as kb
 from .. import texts
-from ..common import is_admin, notify_admins, safe_edit
+from ..common import is_super, notify_admins, safe_edit
 from ..states import UserTopicFlow
 
 log = logging.getLogger(__name__)
@@ -52,7 +52,7 @@ async def show_my_topics(message: Message, user_id: int) -> None:
     await message.answer(text, reply_markup=markup)
 
 
-@router.message(Command("mytopics"))
+@router.message(F.chat.type == "private", Command("mytopics"))
 async def cmd_my_topics(message: Message, state: FSMContext) -> None:
     await state.clear()
     await show_my_topics(message, message.from_user.id)
@@ -111,7 +111,7 @@ async def got_keywords(message: Message, state: FSMContext) -> None:
             await s.commit()
             await message.answer(
                 f"⛔ У вас уже {limit} личных тем — удалите одну, чтобы добавить новую.",
-                reply_markup=kb.main_menu(await is_admin(user_id)),
+                reply_markup=kb.main_menu(is_super(user_id)),
             )
             return
         slug = await unique_slug(s, title, user_id)
@@ -131,7 +131,7 @@ async def got_keywords(message: Message, state: FSMContext) -> None:
         f"✅ Тема <b>{html.escape(title)}</b> добавлена.\n"
         "Новости из архива подтянутся в неё через минуту, дальше — автоматически.\n\n"
         "📨 Заявка на добавление темы в общий пул отправлена админам.",
-        reply_markup=kb.main_menu(await is_admin(user_id)),
+        reply_markup=kb.main_menu(is_super(user_id)),
     )
     text, markup = await _view(user_id)
     await message.answer(text, reply_markup=markup)

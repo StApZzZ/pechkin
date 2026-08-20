@@ -53,55 +53,68 @@ async def reply_in_dm(message, text: str, markup=None) -> bool:
         return False
 
 
+async def erase(message) -> bool:
+    """Убирает сообщение из чата. Требует у бота права удалять сообщения."""
+    try:
+        await message.delete()
+        return True
+    except Exception as e:
+        log.info("Не удалось удалить сообщение в чате %s: %s", message.chat.id, e)
+        return False
+
+
 def is_super(user_id: int) -> bool:
+    """Супер-админ — только из .env: он распоряжается самим ботом."""
     return user_id in settings.super_admins
 
 
-async def is_admin(user_id: int) -> bool:
-    if is_super(user_id):
-        return True
-    async with db.session() as s:
-        user = await repo.get_user_row(s, user_id)
-    return bool(user and user.is_admin)
-
-
-async def admin_ids() -> list[int]:
-    async with db.session() as s:
-        rows = await repo.admin_users(s)
-    return sorted({u.id for u in rows} | settings.super_admins)
+def super_admin_ids() -> list[int]:
+    return sorted(settings.super_admins)
 
 
 async def notify_admins(
     bot: Bot, text: str, markup: InlineKeyboardMarkup | None = None
 ) -> None:
-    for uid in await admin_ids():
+    for uid in super_admin_ids():
         try:
             await bot.send_message(uid, text, reply_markup=markup)
         except Exception as e:
-            log.info("Не доставлено админу %s: %s", uid, e)
+            log.info("Не доставлено супер-админу %s: %s", uid, e)
 
 
-async def can_manage_feed(bot: Bot, user_id: int, feed: Feed) -> bool:
-    """Право настраивать площадку: владелец, админ чата или админ бота."""
-    if feed.owner_id == user_id or await is_admin(user_id):
+def can_manage_feed(user_id: int, feed: Feed) -> bool:
+    """Право настраивать площадку.
+
+    Настройками бота в чате распоряжается тот, кто его туда добавил, — и
+    больше никто, кроме супер-админов. Остальные админы чата управляют чатом,
+    а не ботом: иначе любой из них мог бы переписать чужое расписание.
+    """
+    if is_super(user_id) or feed.owner_id == user_id:
         return True
-    if feed.kind == "dm":
-        return feed.chat_id == user_id
-    try:
-        member = await bot.get_chat_member(feed.chat_id, user_id)
-    except Exception:
-        return False
-    return member.status in ("creator", "administrator")
+    return feed.kind == "dm" and feed.chat_id == user_id
 
 
 async def is_chat_admin(bot: Bot, chat_id: int, user_id: int) -> bool:
-    if await is_admin(user_id):
+    """Админ ли пользователь в самом Telegram-чате — проверка при заведении
+    площадки: подключить бота к чату может только его администратор."""
+    if is_super(user_id):
         return True
     try:
         member = await bot.get_chat_member(chat_id, user_id)
     except Exception:
         return False
     return member.status in ("creator", "administrator")
+
+
+async def feed_owner_name(bot: Bot, feed: Feed) -> str:
+    """Как назвать владельца площадки в отказе «нет прав»."""
+    async with db.session() as s:
+        user = await repo.get_user_row(s, feed.owner_id)
+    if user and user.username:
+        return f"@{user.username}"
+    if user and user.first_name:
+        return html.escape(user.first_name)
+    return f"<code>{feed.owner_id}</code>"
 
 
 def topics_line(topics: list[Topic]) -> str:

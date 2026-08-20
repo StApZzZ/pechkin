@@ -42,7 +42,7 @@ async def show_topics(message: Message, user_id: int) -> None:
     await message.answer(text, reply_markup=markup)
 
 
-@router.message(Command("news"))
+@router.message(F.chat.type == "private", Command("news"))
 async def cmd_news(message: Message, state: FSMContext) -> None:
     await state.clear()
     await show_topics(message, message.from_user.id)

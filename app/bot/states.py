@@ -26,4 +26,3 @@ class AdminFlow(StatesGroup):
     topic_edit_keywords = State()
     source_url = State()
     param_value = State()
-    admin_ref = State()

@@ -13,7 +13,7 @@ from ... import db
 from ...db import repo
 from .. import keyboards as kb
 from .. import texts
-from ..common import is_admin, reply_in_dm
+from ..common import is_super, reply_in_dm
 from . import admin, feeds, mytopics, news
 
 log = logging.getLogger(__name__)
@@ -23,10 +23,11 @@ PRIVATE = F.chat.type == "private"
 
 
 async def _touch(message: Message) -> bool:
+    """Запоминает пользователя и говорит, супер-админ ли он."""
     async with db.session() as s:
         await repo.get_or_create_user(s, message.from_user)
         await s.commit()
-    return await is_admin(message.from_user.id)
+    return is_super(message.from_user.id)
 
 
 @router.message(CommandStart())
@@ -46,7 +47,7 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
 @router.message(PRIVATE, F.text == kb.BTN_HELP)
 async def cmd_help(message: Message, state: FSMContext) -> None:
     await state.clear()
-    admin_flag = await is_admin(message.from_user.id)
+    admin_flag = is_super(message.from_user.id)
     await message.answer(texts.help_text(admin_flag), reply_markup=kb.main_menu(admin_flag))
 
 
@@ -64,16 +65,16 @@ async def cmd_id(message: Message) -> None:
     if message.chat.type == "private":
         await message.answer(answer)
         return
-    # в чат не пишем: ответ уходит в личку тому, кто спросил
-    if not await reply_in_dm(message, answer):
-        await message.answer(answer)
+    # в чат не пишем: ответ уходит в личку тому, кто спросил. Личка закрыта —
+    # молчим: чат остаётся лентой новостей, а не перепиской с ботом
+    await reply_in_dm(message, answer)
 
 
 @router.message(PRIVATE, F.text == kb.BTN_CANCEL)
 async def cmd_cancel(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
-        "Отменено.", reply_markup=kb.main_menu(await is_admin(message.from_user.id))
+        "Отменено.", reply_markup=kb.main_menu(is_super(message.from_user.id))
     )
 
 
@@ -123,5 +124,5 @@ fallback_router = Router(name="fallback")
 @fallback_router.message(PRIVATE, StateFilter(None), F.text)
 async def fallback(message: Message) -> None:
     await message.answer(
-        texts.USE_BUTTONS, reply_markup=kb.main_menu(await is_admin(message.from_user.id))
+        texts.USE_BUTTONS, reply_markup=kb.main_menu(is_super(message.from_user.id))
     )

@@ -17,9 +17,11 @@ from .. import texts
 from ...config import settings
 from ..common import (
     can_manage_feed,
+    erase,
     feed_card_text,
-    is_admin,
+    feed_owner_name,
     is_chat_admin,
+    is_super,
     parse_topic_ref,
     reply_in_dm,
     safe_edit,
@@ -78,8 +80,10 @@ async def show_my_digest(message: Message, user_id: int) -> None:
 
 
 async def _manageable_feeds(user_id: int) -> list[Feed]:
+    """Площадки, которыми человек распоряжается: свои — или все, если он
+    супер-админ."""
     async with db.session() as s:
-        if await is_admin(user_id):
+        if is_super(user_id):
             feeds = await repo.all_feeds(s, kind="chat")
         else:
             feeds = [f for f in await repo.user_feeds(s, user_id) if f.kind == "chat"]
@@ -94,12 +98,9 @@ async def show_places(message: Message, user_id: int) -> None:
     await message.answer(text, reply_markup=kb.feeds_list_kb(feeds))
 
 
-@router.message(Command("digest"))
+@router.message(F.chat.type == "private", Command("digest"))
 async def cmd_digest(message: Message, state: FSMContext) -> None:
     await state.clear()
-    if message.chat.type != "private":
-        await message.answer("Личная сводка настраивается в личке бота.")
-        return
     await show_my_digest(message, message.from_user.id)
 
 
@@ -110,10 +111,26 @@ async def cmd_setup(message: Message, state: FSMContext) -> None:
         await show_places(message, message.from_user.id)
         return
     if not await is_chat_admin(message.bot, message.chat.id, message.from_user.id):
-        await message.answer(texts.SETUP_NOT_ADMIN)
+        # в чат не отвечаем совсем: команда от неадмина не должна оставлять
+        # следов ни своих, ни бота — объяснение уходит в личку
+        await erase(message)
+        await reply_in_dm(message, texts.SETUP_NOT_ADMIN)
         return
     # команда отправлена внутри топика форума — привязываемся к нему
     thread_id = message.message_thread_id if message.is_topic_message else None
+    async with db.session() as s:
+        existing = await repo.feed_for_chat(s, message.chat.id)
+    if existing is not None and not can_manage_feed(message.from_user.id, existing):
+        # чат уже подключён кем-то другим: переписывать чужие настройки
+        # администратор чата не может — ботом здесь распоряжается тот, кто его привёл
+        owner = await feed_owner_name(message.bot, existing)
+        note = (
+            f"ℹ️ Бота в «{html.escape(message.chat.title or str(message.chat.id))}» "
+            f"подключил {owner} — настройки выпуска у него.\n"
+            "Если нужно перенастроить, попросите его или обратитесь к супер-админу бота."
+        )
+        await reply_in_dm(message, note)
+        return
     async with db.session() as s:
         feed = await repo.feed_for_chat(s, message.chat.id)
         if feed is None:
@@ -219,7 +236,7 @@ async def _create_place(message: Message, chat_id: int, title: str) -> None:
         feed_id = feed.id
     await message.answer(
         ("✅ Площадка добавлена." if created else "ℹ️ Эта площадка уже настроена."),
-        reply_markup=kb.main_menu(await is_admin(message.from_user.id)),
+        reply_markup=kb.main_menu(is_super(message.from_user.id)),
     )
     view = await _feed_view(feed_id)
     if view:
@@ -298,8 +315,12 @@ async def _load(cb: CallbackQuery, feed_id: int) -> Feed | None:
     if feed is None:
         await cb.answer("Площадка удалена", show_alert=True)
         return None
-    if not await can_manage_feed(cb.bot, cb.from_user.id, feed):
-        await cb.answer("⛔ Нет прав на эту площадку", show_alert=True)
+    if not can_manage_feed(cb.from_user.id, feed):
+        owner = await feed_owner_name(cb.bot, feed)
+        await cb.answer(
+            f"⛔ Этой площадкой распоряжается тот, кто добавил сюда бота ({owner})",
+            show_alert=True,
+        )
         return None
     return feed
 
@@ -447,7 +468,7 @@ async def got_custom_time(message: Message, state: FSMContext) -> None:
         if feed is None:
             await message.answer("Площадка удалена.")
             return
-        if not await can_manage_feed(message.bot, message.from_user.id, feed):
+        if not can_manage_feed(message.from_user.id, feed):
             await message.answer("⛔ Нет прав на эту площадку.")
             return
         feed.times = add_time(feed.times, hhmm)
@@ -455,7 +476,7 @@ async def got_custom_time(message: Message, state: FSMContext) -> None:
         await s.commit()
     await message.answer(
         f"✅ Время {hhmm} добавлено.",
-        reply_markup=kb.main_menu(await is_admin(message.from_user.id)),
+        reply_markup=kb.main_menu(is_super(message.from_user.id)),
     )
     view = await _feed_view(feed_id)
     if view:
@@ -635,14 +656,14 @@ async def got_custom_language(message: Message, state: FSMContext) -> None:
         if feed is None:
             await message.answer("Площадка удалена.")
             return
-        if not await can_manage_feed(message.bot, message.from_user.id, feed):
+        if not can_manage_feed(message.from_user.id, feed):
             await message.answer("⛔ Нет прав на эту площадку.")
             return
         feed.language = language
         await s.commit()
     await message.answer(
         f"✅ Язык саммари: <b>{html.escape(language)}</b>.",
-        reply_markup=kb.main_menu(await is_admin(message.from_user.id)),
+        reply_markup=kb.main_menu(is_super(message.from_user.id)),
     )
     view = await _feed_view(feed_id)
     if view:
@@ -726,7 +747,7 @@ async def got_thread(message: Message, state: FSMContext) -> None:
             await state.clear()
             await message.answer("Площадка удалена.")
             return
-        if not await can_manage_feed(message.bot, message.from_user.id, feed):
+        if not can_manage_feed(message.from_user.id, feed):
             await state.clear()
             await message.answer("⛔ Нет прав на эту площадку.")
             return
@@ -744,7 +765,7 @@ async def got_thread(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
         f"✅ Выпуск будет уходить в топик <code>{thread_id}</code>.",
-        reply_markup=kb.main_menu(await is_admin(message.from_user.id)),
+        reply_markup=kb.main_menu(is_super(message.from_user.id)),
     )
     view = await _feed_view(feed_id)
     if view:

@@ -39,7 +39,13 @@ async def unique_slug(s, title: str, owner_id: int) -> str:
 
 async def run() -> None:
     async with db.session() as s:
-        for uid in settings.super_admins | settings.initial_admins:
+        # права живут в .env; в базе только отметка — чтобы старые выдачи
+        # прав из бота не пережили смену модели
+        for user in await repo.admin_users(s):
+            if user.id not in settings.super_admins:
+                await repo.set_admin(s, user.id, False)
+                log.info("Снята устаревшая отметка админа с %s", user.id)
+        for uid in settings.super_admins:
             await repo.set_admin(s, uid, True)
 
         if not await repo.global_topics(s, enabled_only=False):

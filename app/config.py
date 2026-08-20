@@ -27,9 +27,10 @@ class Settings(BaseSettings):
     bot_username: str = "StApZzZ_pechkin_bot"  # для подписи «перейти в @…»
 
     # --- Права ---
-    # Супер-админ: назначает и снимает админов. Правится только здесь.
+    # Супер-админы: распоряжаются самим ботом — темы общего пула, источники,
+    # параметры, все площадки. Список задаётся только здесь, из бота не меняется.
     super_admin_ids: str = "514678162"
-    # Админы «из коробки» (список тем, источники, площадки). CSV id.
+    # Прежнее имя той же роли; оставлено, чтобы не ломать старые .env.
     admin_ids: str = ""
 
     # --- База данных ---
@@ -82,11 +83,7 @@ class Settings(BaseSettings):
 
     @property
     def super_admins(self) -> set[int]:
-        return _ids(self.super_admin_ids)
-
-    @property
-    def initial_admins(self) -> set[int]:
-        return _ids(self.admin_ids)
+        return _ids(self.super_admin_ids) | _ids(self.admin_ids)
 
     @property
     def ai_providers(self) -> list[str]:

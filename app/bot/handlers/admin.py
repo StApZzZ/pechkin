@@ -10,14 +10,13 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 from ... import ai, db, ingest, params
-from ...config import settings
 from ...db import repo
 from ...db.models import GLOBAL
 from ...digest import period_since
 from ...seed import unique_slug
 from .. import keyboards as kb
 from .. import texts
-from ..common import is_admin, is_super, safe_edit
+from ..common import is_super, safe_edit, super_admin_ids
 from ..states import AdminFlow
 from .mytopics import PERSONAL_EMOJI, parse_keywords
 
@@ -36,7 +35,8 @@ def split_emoji(title: str) -> tuple[str, str]:
 
 
 async def _guard(event, user_id: int) -> bool:
-    if await is_admin(user_id):
+    """Админка — только супер-админам из .env: это настройки самого бота."""
+    if is_super(user_id):
         return True
     if isinstance(event, CallbackQuery):
         await event.answer(texts.NOT_ADMIN, show_alert=True)
@@ -67,7 +67,7 @@ async def show_admin(message: Message, user_id: int) -> None:
     await message.answer(text, reply_markup=kb.admin_menu_kb(data["pending"], is_super(user_id)))
 
 
-@router.message(Command("admin"))
+@router.message(F.chat.type == "private", Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext) -> None:
     await state.clear()
     await show_admin(message, message.from_user.id)
@@ -567,7 +567,7 @@ async def got_source_url(message: Message, state: FSMContext) -> None:
         await state.clear()
 
 
-@router.message(Command("sources"))
+@router.message(F.chat.type == "private", Command("sources"))
 async def cmd_sources(message: Message, state: FSMContext) -> None:
     if not await _guard(message, message.from_user.id):
         return
@@ -576,7 +576,7 @@ async def cmd_sources(message: Message, state: FSMContext) -> None:
     await message.answer(text, reply_markup=markup)
 
 
-@router.message(Command("addsource"))
+@router.message(F.chat.type == "private", Command("addsource"))
 async def cmd_add_source(
     message: Message, command: CommandObject, state: FSMContext
 ) -> None:
@@ -692,85 +692,33 @@ async def got_param_value(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(kb.AdmCb.filter(F.action == "admins"))
 async def cb_admins(cb: CallbackQuery, state: FSMContext) -> None:
-    if not is_super(cb.from_user.id):
-        await cb.answer(texts.NOT_SUPER, show_alert=True)
+    if not await _guard(cb, cb.from_user.id):
         return
     await state.clear()
+    lines = ["👑 <b>Супер-админы</b>", ""]
     async with db.session() as s:
-        admins = await repo.admin_users(s)
-    supers = ", ".join(f"<code>{i}</code>" for i in sorted(settings.super_admins))
-    await safe_edit(
-        cb,
-        f"👑 <b>Админы</b>\n\nСупер-админ: {supers}\n"
-        "Супер-админа можно поменять только в настройках сервера "
-        "(<code>SUPER_ADMIN_IDS</code> в .env).",
-        kb.admin_admins_kb(admins),
-    )
+        for uid in super_admin_ids():
+            user = await repo.get_user_row(s, uid)
+            name = ""
+            if user and user.username:
+                name = f" — @{user.username}"
+            elif user and user.first_name:
+                name = f" — {html.escape(user.first_name)}"
+            lines.append(f"• <code>{uid}</code>{name}")
+    lines += [
+        "",
+        "Они распоряжаются самим ботом: темы общего пула, источники, параметры, "
+        "все площадки.",
+        "",
+        "Список задаётся на сервере — <code>SUPER_ADMIN_IDS</code> в "
+        "<code>.env</code>, через запятую. Из бота он не меняется намеренно: "
+        "права на бота не должны зависеть от нажатой кнопки.",
+        "",
+        "Настройками бота в конкретном чате распоряжается тот, кто добавил его "
+        "в этот чат.",
+    ]
+    await safe_edit(cb, "\n".join(lines), kb.admin_back_kb())
     await cb.answer()
-
-
-@router.callback_query(kb.AdmCb.filter(F.action == "aadd"))
-async def cb_admin_add(cb: CallbackQuery, state: FSMContext) -> None:
-    if not is_super(cb.from_user.id):
-        await cb.answer(texts.NOT_SUPER, show_alert=True)
-        return
-    await state.set_state(AdminFlow.admin_ref)
-    await cb.message.answer(
-        "👑 Пришлите ID пользователя числом либо @username "
-        "(пользователь должен хотя бы раз написать боту).",
-        reply_markup=kb.cancel_kb(),
-    )
-    await cb.answer()
-
-
-@router.message(AdminFlow.admin_ref, F.text)
-async def got_admin_ref(message: Message, state: FSMContext) -> None:
-    if not is_super(message.from_user.id):
-        await state.clear()
-        return
-    raw = message.text.strip()
-    async with db.session() as s:
-        if raw.lstrip("-").isdigit():
-            user = await repo.set_admin(s, int(raw), True)
-        else:
-            found = await repo.find_user_by_username(s, raw)
-            if found is None:
-                await message.answer(
-                    "⚠️ Не нашёл такого пользователя. Пусть напишет боту /start, "
-                    "либо пришлите его числовой ID."
-                )
-                return
-            user = await repo.set_admin(s, found.id, True)
-        await s.commit()
-        admin_id = user.id
-    await state.clear()
-    await message.answer(
-        f"✅ Пользователь <code>{admin_id}</code> теперь админ.",
-        reply_markup=kb.main_menu(True),
-    )
-    try:
-        await message.bot.send_message(
-            admin_id, "👑 Вам выданы права администратора бота. Раздел «⚙️ Админка» в меню."
-        )
-    except Exception:
-        log.info("Не удалось уведомить нового админа %s", admin_id)
-
-
-@router.callback_query(kb.AdmCb.filter(F.action == "adel"))
-async def cb_admin_del(cb: CallbackQuery, callback_data: kb.AdmCb) -> None:
-    if not is_super(cb.from_user.id):
-        await cb.answer(texts.NOT_SUPER, show_alert=True)
-        return
-    if callback_data.id in settings.super_admins:
-        await cb.answer("Супер-админа снять нельзя", show_alert=True)
-        return
-    async with db.session() as s:
-        await repo.set_admin(s, callback_data.id, False)
-        admins = await repo.admin_users(s)
-        await s.commit()
-    supers = ", ".join(f"<code>{i}</code>" for i in sorted(settings.super_admins))
-    await safe_edit(cb, f"👑 <b>Админы</b>\n\nСупер-админ: {supers}", kb.admin_admins_kb(admins))
-    await cb.answer("Права сняты")
 
 
 # --- Площадки, статистика, служебные действия ---

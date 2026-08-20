@@ -11,7 +11,6 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from .. import params
-from ..config import settings
 from ..db.models import Feed, Source, Topic
 from ..timeutil import DAY_NAMES, parse_times
 
@@ -78,13 +77,13 @@ class ParamCb(CallbackData, prefix="pr"):
 
 # --- Главное меню ---
 
-def main_menu(is_admin: bool = False) -> ReplyKeyboardMarkup:
+def main_menu(is_super: bool = False) -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton(text=BTN_NEWS), KeyboardButton(text=BTN_DIGEST)],
         [KeyboardButton(text=BTN_TOPICS), KeyboardButton(text=BTN_PLACES)],
     ]
     last = [KeyboardButton(text=BTN_HELP)]
-    if is_admin:
+    if is_super:
         last.append(KeyboardButton(text=BTN_ADMIN))
     rows.append(last)
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
@@ -458,7 +457,7 @@ def feed_delete_kb(feed_id: int) -> InlineKeyboardMarkup:
 
 # --- Админка ---
 
-def admin_menu_kb(pending: int, is_super: bool) -> InlineKeyboardMarkup:
+def admin_menu_kb(pending: int, is_super: bool = True) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     b.button(text="🗂 Темы пула", callback_data=AdmCb(action="topics"))
     b.button(
@@ -472,12 +471,11 @@ def admin_menu_kb(pending: int, is_super: bool) -> InlineKeyboardMarkup:
     b.button(text="🔄 Собрать новости", callback_data=AdmCb(action="ingest"))
     b.button(text="♻️ Переразложить темы", callback_data=AdmCb(action="reclass"))
     b.adjust(2, 2, 2, 2)
-    if is_super:
-        b.row(
-            InlineKeyboardButton(
-                text="👑 Админы", callback_data=AdmCb(action="admins").pack()
-            )
+    b.row(
+        InlineKeyboardButton(
+            text="👑 Супер-админы", callback_data=AdmCb(action="admins").pack()
         )
+    )
     return b.as_markup()
 
 
@@ -586,21 +584,6 @@ def param_kb(key: str) -> InlineKeyboardMarkup:
     b.adjust(2)
     b.row(
         InlineKeyboardButton(text="◀️ К параметрам", callback_data=AdmCb(action="params").pack())
-    )
-    return b.as_markup()
-
-
-def admin_admins_kb(admins) -> InlineKeyboardMarkup:
-    b = InlineKeyboardBuilder()
-    for user in admins:
-        if user.id in settings.super_admins:
-            continue
-        name = f"@{user.username}" if user.username else (user.first_name or str(user.id))
-        b.button(text=f"🗑 {name} ({user.id})"[:60], callback_data=AdmCb(action="adel", id=user.id))
-    b.adjust(1)
-    b.row(
-        InlineKeyboardButton(text="➕ Добавить админа", callback_data=AdmCb(action="aadd").pack()),
-        InlineKeyboardButton(text="◀️ В админку", callback_data=AdmCb(action="menu").pack()),
     )
     return b.as_markup()
 

@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timezone
 
 from aiogram import F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
@@ -516,45 +516,83 @@ async def cb_source_new(cb: CallbackQuery, state: FSMContext) -> None:
     await cb.answer()
 
 
-@router.message(AdminFlow.source_url, F.text)
-async def got_source_url(message: Message, state: FSMContext) -> None:
-    if not await _guard(message, message.from_user.id):
-        await state.clear()
-        return
-    raw = message.text.strip()
+async def add_source(message: Message, raw: str) -> bool:
+    """Проверяет и заводит источник. False — адрес не подошёл, ждём другой."""
+    raw = raw.strip()
     kind = "rss" if raw.lower().startswith("http") else "tg"
     if kind == "tg":
         from ...sources import telegram as tg_source
 
-        ref = raw.lstrip("@").split("/")[-1]
-        probe = await tg_source.probe(ref)
-        url = ref.lower()
+        url = tg_source.normalize(raw)
+        probe = await tg_source.probe(url)
     else:
         from ...sources import rss as rss_source
 
-        probe = await rss_source.probe(raw)
         url = raw
+        probe = await rss_source.probe(raw)
     if probe is None:
         await message.answer(
-            "⚠️ Источник не отвечает или это не лента новостей. Проверьте адрес "
-            "и пришлите ещё раз, либо нажмите «✖️ Отмена»."
+            "⚠️ Источник не отвечает или это не лента новостей.\n"
+            "Проверьте адрес и пришлите ещё раз: ссылка на RSS/Atom "
+            "(<code>https://example.com/feed.xml</code>) или @username "
+            "публичного Telegram-канала."
         )
-        return
+        return False
     title, count = probe
-    await state.clear()
     async with db.session() as s:
         if await repo.source_by_url(s, url) is not None:
-            await message.answer("ℹ️ Такой источник уже добавлен.", reply_markup=kb.main_menu(True))
+            await message.answer(
+                "ℹ️ Такой источник уже добавлен.", reply_markup=kb.main_menu(True)
+            )
         else:
             await repo.create_source(s, kind, url, title)
             await s.commit()
             await message.answer(
                 f"✅ Источник <b>{html.escape(title)}</b> добавлен "
-                f"(на пробу получено {count} новостей).",
+                f"(на пробу получено {count} новостей).\n"
+                "Новости из него подтянутся при ближайшем опросе.",
                 reply_markup=kb.main_menu(True),
             )
     text, markup = await _sources_view()
     await message.answer(text, reply_markup=markup)
+    return True
+
+
+@router.message(AdminFlow.source_url, F.text)
+async def got_source_url(message: Message, state: FSMContext) -> None:
+    if not await _guard(message, message.from_user.id):
+        await state.clear()
+        return
+    if await add_source(message, message.text):
+        await state.clear()
+
+
+@router.message(Command("sources"))
+async def cmd_sources(message: Message, state: FSMContext) -> None:
+    if not await _guard(message, message.from_user.id):
+        return
+    await state.clear()
+    text, markup = await _sources_view()
+    await message.answer(text, reply_markup=markup)
+
+
+@router.message(Command("addsource"))
+async def cmd_add_source(
+    message: Message, command: CommandObject, state: FSMContext
+) -> None:
+    if not await _guard(message, message.from_user.id):
+        return
+    if not command.args:
+        await state.set_state(AdminFlow.source_url)
+        await message.answer(
+            "📡 Пришлите адрес источника:\n"
+            "• ссылку на RSS/Atom — <code>https://example.com/feed.xml</code>\n"
+            "• либо @username публичного Telegram-канала",
+            reply_markup=kb.cancel_kb(),
+        )
+        return
+    await state.clear()
+    await add_source(message, command.args)
 
 
 # --- Параметры ---

@@ -39,6 +39,20 @@ def parse_topic_ref(text: str) -> tuple[int | None, int | None]:
     return chat_id, int(m.group("thread"))
 
 
+async def reply_in_dm(message, text: str, markup=None) -> bool:
+    """Отвечает в личку тому, кто написал в чат. False — личка недоступна.
+
+    Всё, что не новости, живёт в личке: чат не должен превращаться в панель
+    управления ботом.
+    """
+    try:
+        await message.bot.send_message(message.from_user.id, text, reply_markup=markup)
+        return True
+    except Exception as e:
+        log.info("Личка пользователя %s недоступна: %s", message.from_user.id, e)
+        return False
+
+
 def is_super(user_id: int) -> bool:
     return user_id in settings.super_admins
 

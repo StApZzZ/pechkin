@@ -14,12 +14,14 @@ from ...db.models import Feed
 from ...timeutil import DAY_PRESETS, add_time, compute_next_run, parse_hhmm, remove_time
 from .. import keyboards as kb
 from .. import texts
+from ...config import settings
 from ..common import (
     can_manage_feed,
     feed_card_text,
     is_admin,
     is_chat_admin,
     parse_topic_ref,
+    reply_in_dm,
     safe_edit,
 )
 from ..states import FeedFlow
@@ -134,14 +136,22 @@ async def cmd_setup(message: Message, state: FSMContext) -> None:
         await s.commit()
         feed_id = feed.id
     note = (
-        f"🧵 Выпуск будет уходить в этот топик (<code>{thread_id}</code>).\n\n"
+        f"🧵 Выпуск будет уходить в топик <code>{thread_id}</code> "
+        f"чата «{html.escape(message.chat.title or str(message.chat.id))}».\n\n"
         if thread_id is not None
-        else ""
+        else f"📣 Площадка «{html.escape(message.chat.title or str(message.chat.id))}» "
+        "настраивается здесь.\n\n"
     )
     view = await _feed_view(feed_id)
-    if view:
-        text, markup = view
-        await message.answer(note + text, reply_markup=markup)
+    if view is None:
+        return
+    text, markup = view
+    # карточка уходит в личку: в чате бот публикует только новости
+    if not await reply_in_dm(message, note + text, markup):
+        await message.answer(
+            "Настройки я показываю только в личке. Напишите мне "
+            f"@{settings.bot_username} и повторите /setup здесь."
+        )
 
 
 # --- Добавление площадки из лички ---

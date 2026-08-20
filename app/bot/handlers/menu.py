@@ -2,6 +2,8 @@
 
 Роутер подключается первым: кнопки меню должны срабатывать в любом состоянии.
 """
+import logging
+
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -11,9 +13,10 @@ from ... import db
 from ...db import repo
 from .. import keyboards as kb
 from .. import texts
-from ..common import is_admin
+from ..common import is_admin, reply_in_dm
 from . import admin, feeds, mytopics, news
 
+log = logging.getLogger(__name__)
 router = Router(name="menu")
 
 PRIVATE = F.chat.type == "private"
@@ -29,11 +32,8 @@ async def _touch(message: Message) -> bool:
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext) -> None:
     await state.clear()
+    # в чатах бот молчит: там только новости, всё остальное — в личке
     if message.chat.type != "private":
-        await message.answer(
-            "👋 Я собираю новости по темам и публикую сводку «Топ тем».\n"
-            "Администратор чата может настроить выпуск командой /setup."
-        )
         return
     admin_flag = await _touch(message)
     await message.answer(
@@ -42,19 +42,31 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(Command("help"))
+@router.message(PRIVATE, Command("help"))
 @router.message(PRIVATE, F.text == kb.BTN_HELP)
 async def cmd_help(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer(texts.HELP, reply_markup=kb.main_menu(await is_admin(message.from_user.id)))
+    admin_flag = await is_admin(message.from_user.id)
+    await message.answer(texts.help_text(admin_flag), reply_markup=kb.main_menu(admin_flag))
 
 
 @router.message(Command("id"))
 async def cmd_id(message: Message) -> None:
-    await message.answer(
-        f"ID чата: <code>{message.chat.id}</code>\n"
+    thread = (
+        f"\nТопик: <code>{message.message_thread_id}</code>"
+        if message.is_topic_message and message.message_thread_id
+        else ""
+    )
+    answer = (
+        f"ID чата: <code>{message.chat.id}</code>{thread}\n"
         f"Ваш ID: <code>{message.from_user.id}</code>"
     )
+    if message.chat.type == "private":
+        await message.answer(answer)
+        return
+    # в чат не пишем: ответ уходит в личку тому, кто спросил
+    if not await reply_in_dm(message, answer):
+        await message.answer(answer)
 
 
 @router.message(PRIVATE, F.text == kb.BTN_CANCEL)

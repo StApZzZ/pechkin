@@ -358,19 +358,43 @@ async def test_handlers() -> None:
         place = await repo.feed_for_chat(s, -1009999)
     check("канал добавлен кнопкой выбора", place is not None and place.kind == "chat")
 
-    out = await feed_update(message_update("/setup", uid=TESTADMIN, chat_id=GROUP, chat_type="supergroup"))
+    before = len(sent)
+    await feed_update(message_update("/setup", uid=TESTADMIN, chat_id=GROUP, chat_type="supergroup"))
+    replies = sent[before:]
     async with db.session() as s:
         group_feed = await repo.feed_for_chat(s, GROUP)
-    check("/setup в группе создаёт площадку", group_feed is not None and any("Группа" in t for t in out))
+    check("/setup в группе создаёт площадку", group_feed is not None)
+    check("карточка ушла в личку, а не в чат",
+          bool(replies) and all(chat == TESTADMIN for _, chat, _ in replies),
+          f"адресаты: {[c for _, c, _ in replies]}")
 
-    out = await feed_update(message_update(
+    before = len(sent)
+    await feed_update(message_update(
         "/setup", uid=TESTADMIN, chat_id=GROUP, chat_type="supergroup",
         message_thread_id=2, is_topic_message=True,
     ))
+    replies = sent[before:]
     async with db.session() as s:
         group_feed = await repo.feed_for_chat(s, GROUP)
-    check("/setup в топике привязывает топик", group_feed.thread_id == 2,
-          any("топик" in t for t in out) and "с пояснением")
+    check("/setup в топике привязывает топик", group_feed.thread_id == 2)
+    check("про топик сказано в личке",
+          any("топик" in text for _, chat, text in replies if chat == TESTADMIN))
+
+    before = len(sent)
+    await feed_update(message_update("/start", uid=TESTADMIN, chat_id=GROUP, chat_type="supergroup"))
+    await feed_update(message_update("/help", uid=TESTADMIN, chat_id=GROUP, chat_type="supergroup"))
+    await feed_update(message_update("просто болтовня", uid=TESTADMIN, chat_id=GROUP,
+                                     chat_type="supergroup"))
+    check("в чат бот ничего не пишет", len(sent) == before,
+          f"написал {len(sent) - before} раз")
+
+    before = len(sent)
+    await feed_update(message_update("/id", uid=TESTADMIN, chat_id=GROUP, chat_type="supergroup",
+                                     message_thread_id=2, is_topic_message=True))
+    replies = sent[before:]
+    check("/id отвечает в личку и знает топик",
+          bool(replies) and all(chat == TESTADMIN for _, chat, _ in replies)
+          and any("Топик" in text for _, _, text in replies))
 
     await feed_update(callback_update(f"f|threadclear|{group_feed.id}|", uid=TESTADMIN))
     async with db.session() as s:
@@ -404,6 +428,17 @@ async def test_handlers() -> None:
     async with db.session() as s:
         admins = {u.id for u in await repo.admin_users(s)}
     check("супер-админ выдал права", TESTADMIN in admins)
+
+    out = await feed_update(message_update("/sources"))
+    check("/sources открывает список источников", any("Источники" in t for t in out))
+    out = await feed_update(message_update("/addsource"))
+    check("/addsource без адреса просит адрес", any("адрес источника" in t for t in out))
+    await feed_update(message_update("✖️ Отмена"))
+    out = await feed_update(message_update("/sources", uid=999))
+    check("посторонний источники не трогает", any("только администраторам" in t for t in out))
+
+    out = await feed_update(message_update("ℹ️ Помощь"))
+    check("в справке админа есть /addsource", any("/addsource" in t for t in out))
 
     out = await feed_update(message_update("⚙️ Админка", uid=999))
     check("посторонний в админку не попадает", any("только администраторам" in t for t in out))

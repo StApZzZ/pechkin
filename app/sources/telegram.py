@@ -16,7 +16,7 @@ MAX_PAGES = 2  # ~20 постов на страницу
 BODY_LIMIT = 2000
 
 
-def _normalize(username: str) -> str:
+def normalize(username: str) -> str:
     username = username.strip().lower()
     for prefix in ("https://", "http://", "t.me/", "telegram.me/", "s/", "@"):
         username = username.removeprefix(prefix)
@@ -58,7 +58,7 @@ def _parse_page(html_text: str, username: str) -> tuple[list[RawItem], int | Non
 
 
 async def fetch(username: str, limit: int = 40) -> tuple[str, list[RawItem]]:
-    username = _normalize(username)
+    username = normalize(username)
     collected: list[RawItem] = []
     before: int | None = None
     title = f"@{username}"

@@ -364,6 +364,21 @@ async def test_handlers() -> None:
         group_feed = await repo.feed_for_chat(s, GROUP)
     check("топик снимается кнопкой", group_feed.thread_id is None)
 
+    # переезд обычной группы в супергруппу: id меняется, дубля быть не должно
+    SUPER_ID = -1009876543210
+    async with db.session() as s:
+        await repo.mark_sent(s, group_feed.id, [1, 2, 3])
+        moved = await repo.create_feed(s, chat_id=SUPER_ID, owner_id=TESTADMIN,
+                                       kind="chat", chat_title="Форум", thread_id=7)
+        await repo.mark_sent(s, moved.id, [3, 4])
+        kept = await repo.move_feed_to_chat(s, group_feed.id, SUPER_ID)
+        await s.commit()
+        rows = await repo.feeds_for_chat(s, SUPER_ID)
+        history = await repo.sent_ids(s, kept)
+    check("после переезда площадка одна", len(rows) == 1, f"осталась {kept}")
+    check("история отправок слита", history == {1, 2, 3, 4}, str(sorted(history)))
+    check("топик новой площадки сохранён", rows[0].thread_id == 7)
+
     out = await feed_update(message_update("⚙️ Админка"))
     check("админка открывается супер-админом", any("Админка" in t for t in out))
     await feed_update(callback_update("pr:edit:items_per_topic"))

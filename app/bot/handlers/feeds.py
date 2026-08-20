@@ -224,11 +224,11 @@ async def chat_upgraded(message: Message) -> None:
         feed = await repo.feed_for_chat(s, message.chat.id)
         if feed is None:
             return
-        feed.chat_id = message.migrate_to_chat_id
+        kept = await repo.move_feed_to_chat(s, feed.id, message.migrate_to_chat_id)
         await s.commit()
     log.info(
-        "Площадка %s переехала: %s → %s",
-        feed.id, message.chat.id, message.migrate_to_chat_id,
+        "Площадка %s переехала: %s → %s (осталась %s)",
+        feed.id, message.chat.id, message.migrate_to_chat_id, kept,
     )
 
 

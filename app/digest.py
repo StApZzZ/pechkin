@@ -222,9 +222,7 @@ async def publish(bot: Bot, feed_id: int, mark: bool = True) -> int:
         chat_id = e.migrate_to_chat_id
         log.info("Площадка %s переехала в чат %s", feed_id, chat_id)
         async with db.session() as s:
-            row = await repo.get_feed(s, feed_id)
-            if row is not None:
-                row.chat_id = chat_id
+            feed_id = await repo.move_feed_to_chat(s, feed_id, chat_id)
             await s.commit()
         await send_pages(bot, chat_id, pages, thread_id)
     except TelegramForbiddenError as e:

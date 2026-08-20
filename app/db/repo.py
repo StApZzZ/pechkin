@@ -349,9 +349,51 @@ async def get_feed(s: AsyncSession, feed_id: int) -> Feed | None:
 
 
 async def feed_for_chat(s: AsyncSession, chat_id: int) -> Feed | None:
+    """Площадка чата. Берём самую раннюю: на один чат их должно быть не больше
+    одной, но переезд группы в супергруппу может свести две в одну — падать
+    из-за этого посреди публикации нельзя."""
     return (
-        await s.execute(select(Feed).where(Feed.chat_id == chat_id))
+        await s.execute(
+            select(Feed).where(Feed.chat_id == chat_id).order_by(Feed.id).limit(1)
+        )
     ).scalar_one_or_none()
+
+
+async def feeds_for_chat(s: AsyncSession, chat_id: int) -> list[Feed]:
+    return list(
+        (
+            await s.execute(
+                select(Feed).where(Feed.chat_id == chat_id).order_by(Feed.id)
+            )
+        ).scalars().all()
+    )
+
+
+async def merge_feed_sent(s: AsyncSession, src_id: int, dst_id: int) -> None:
+    """Переносит историю отправок перед удалением дубля площадки, иначе уже
+    показанные новости уйдут в чат повторно."""
+    known = await sent_ids(s, dst_id)
+    for news_id in await sent_ids(s, src_id):
+        if news_id not in known:
+            s.add(FeedSent(feed_id=dst_id, news_id=news_id))
+    await s.flush()
+
+
+async def move_feed_to_chat(s: AsyncSession, feed_id: int, chat_id: int) -> int:
+    """Переносит площадку в новый чат. Если там уже есть площадка — сливает в
+    неё историю и убирает дубль. Возвращает id той, что осталась."""
+    feed = await s.get(Feed, feed_id)
+    if feed is None:
+        return feed_id
+    existing = await feed_for_chat(s, chat_id)
+    if existing is not None and existing.id != feed_id:
+        await merge_feed_sent(s, feed_id, existing.id)
+        if feed.thread_id and not existing.thread_id:
+            existing.thread_id = feed.thread_id
+        await s.execute(delete(Feed).where(Feed.id == feed_id))
+        return existing.id
+    feed.chat_id = chat_id
+    return feed_id
 
 
 async def create_feed(

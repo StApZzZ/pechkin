@@ -67,9 +67,21 @@ class FakeSession(BaseSession):
     async def stream_content(self, *args, **kwargs):
         yield b""
 
+    fail_thread: int | None = None  # топик, который «не найден»
+
     async def make_request(self, bot, method, timeout=None):
         name = type(method).__name__
         payload = method.model_dump(exclude_none=True)
+        if (
+            name == "SendMessage"
+            and self.fail_thread is not None
+            and payload.get("message_thread_id") == self.fail_thread
+        ):
+            from aiogram.exceptions import TelegramBadRequest
+
+            raise TelegramBadRequest(
+                method=method, message="Bad Request: message thread not found"
+            )
         if name in ("SendMessage", "EditMessageText"):
             sent.append((name, payload.get("chat_id"), payload.get("text", "")))
             return Message.model_construct(
@@ -270,9 +282,10 @@ def test_topic_links() -> None:
 
 async def test_handlers() -> None:
     print("\n🤖 Сценарии в боте")
+    session = FakeSession()
     bot = Bot(
         os.environ["BOT_TOKEN"],
-        session=FakeSession(),
+        session=session,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
     )
     dp = Dispatcher(storage=MemoryStorage())
@@ -396,7 +409,56 @@ async def test_handlers() -> None:
     check("посторонний в админку не попадает", any("только администраторам" in t for t in out))
     out = await feed_update(callback_update("a:admins:0:0", uid=TESTADMIN))
     check("обычный админ не правит админов", not any("Супер-админ" in t for t in out))
+    await test_publish_to_topic(bot, session)
     await bot.session.close()
+
+
+async def test_publish_to_topic(bot, session) -> None:
+    print("\n📮 Публикация в топик")
+    from datetime import datetime, timezone
+
+    from app import digest
+    from app.db.models import NewsItem, NewsTopic
+
+    async with db.session() as s:
+        pool = await repo.global_topics(s)
+        topic_id = pool[0].id
+        for n in range(2):
+            item = await repo.add_item(s, NewsItem(
+                source_title="Тест", url=f"https://example.com/{n}",
+                url_hash=f"hash{n}", title_hash=f"th{n}", title=f"Новость {n}",
+                body="текст", summary="суть", importance=5,
+                published_at=datetime.now(timezone.utc), classified=True,
+            ))
+            s.add(NewsTopic(news_id=item.id, topic_id=topic_id))
+        feed = await repo.create_feed(s, chat_id=GROUP, owner_id=SUPER, kind="chat",
+                                      chat_title="Форум", topic_ids=[topic_id],
+                                      thread_id=42)
+        await s.commit()
+        feed_id = feed.id
+
+    before = len(sent)
+    count = await digest.publish(bot, feed_id)
+    check("выпуск ушёл в топик", count == 2 and len(sent) > before)
+
+    # топик исчез: выпуск всё равно должен дойти, привязка — сняться
+    async with db.session() as s:
+        row = await repo.get_feed(s, feed_id)
+        row.thread_id = 999
+        await repo.prune_sent(s, datetime.now(timezone.utc))
+        await s.commit()
+    session.fail_thread = 999
+    before = len(sent)
+    count = await digest.publish(bot, feed_id)
+    session.fail_thread = None
+    async with db.session() as s:
+        row = await repo.get_feed(s, feed_id)
+    check("пропавший топик не отменяет выпуск", count == 2 and len(sent) > before)
+    check("привязка к топику снята", row.thread_id is None)
+    check("владельца предупредили", any("Топик" in text for _, _, text in sent[before:]))
+    async with db.session() as s:
+        await repo.delete_feed(s, feed_id)
+        await s.commit()
 
 
 async def main() -> int:

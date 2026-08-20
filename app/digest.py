@@ -21,6 +21,12 @@ from .timeutil import fmt_date
 log = logging.getLogger(__name__)
 
 PAGE_LIMIT = 3500  # запас до лимита Telegram в 4096 символов
+THREAD_ERRORS = (
+    "message thread not found",
+    "topic_closed",
+    "topic closed",
+    "topic_deleted",
+)
 PERMANENT_ERRORS = (
     "chat not found",
     "bot was kicked",
@@ -230,13 +236,30 @@ async def publish(bot: Bot, feed_id: int, mark: bool = True) -> int:
         await _disable_feed(bot, feed_id, owner_id, str(e))
         return 0
     except TelegramBadRequest as e:
-        # чат удалён, бота исключили, отобрали право писать — чинить нечем,
-        # площадку выключаем, чтобы не долбиться в неё каждое расписание
-        if not any(m in str(e).lower() for m in PERMANENT_ERRORS):
+        if any(m in str(e).lower() for m in THREAD_ERRORS):
+            # топик удалили или закрыли: выпуск важнее места, уходим в общий
+            # поток чата и снимаем привязку, чтобы не спотыкаться каждый раз
+            log.warning("Топик %s в чате %s недоступен: %s", thread_id, chat_id, e)
+            async with db.session() as s:
+                row = await repo.get_feed(s, feed_id)
+                if row is not None:
+                    row.thread_id = None
+                await s.commit()
+            await send_pages(bot, chat_id, pages)
+            await _warn_owner(
+                bot,
+                owner_id,
+                f"🧵 Топик <code>{thread_id}</code> недоступен — выпуск ушёл в общий "
+                "поток чата, привязка к топику снята.",
+            )
+        elif not any(m in str(e).lower() for m in PERMANENT_ERRORS):
             raise
-        log.warning("Публикация в %s невозможна: %s", chat_id, e)
-        await _disable_feed(bot, feed_id, owner_id, str(e))
-        return 0
+        else:
+            # чат удалён, бота исключили, отобрали право писать — чинить
+            # нечем, площадку выключаем, чтобы не долбиться в неё каждый раз
+            log.warning("Публикация в %s невозможна: %s", chat_id, e)
+            await _disable_feed(bot, feed_id, owner_id, str(e))
+            return 0
     except Exception:
         log.exception("Не удалось опубликовать выпуск в %s", chat_id)
         raise
@@ -250,6 +273,13 @@ async def publish(bot: Bot, feed_id: int, mark: bool = True) -> int:
     return len(used)
 
 
+async def _warn_owner(bot: Bot, owner_id: int, text: str) -> None:
+    try:
+        await bot.send_message(owner_id, text)
+    except Exception:
+        log.info("Не удалось предупредить владельца площадки %s", owner_id)
+
+
 async def _disable_feed(bot: Bot, feed_id: int, owner_id: int, reason: str) -> None:
     async with db.session() as s:
         row = await repo.get_feed(s, feed_id)
@@ -258,13 +288,11 @@ async def _disable_feed(bot: Bot, feed_id: int, owner_id: int, reason: str) -> N
         row.enabled = False
         title = row.chat_title or str(row.chat_id)
         await s.commit()
-    try:
-        await bot.send_message(
-            owner_id,
-            f"⚠️ Публикация в «{html.escape(title)}» отключена: бот не может "
-            f"туда писать.\nПричина: {html.escape(reason[:200])}\n\n"
-            "Проверьте, что бот добавлен в чат и имеет право отправлять сообщения, "
-            "затем включите площадку заново.",
-        )
-    except Exception:
-        log.info("Не удалось предупредить владельца площадки %s", owner_id)
+    await _warn_owner(
+        bot,
+        owner_id,
+        f"⚠️ Публикация в «{html.escape(title)}» отключена: бот не может туда "
+        f"писать.\nПричина: {html.escape(reason[:200])}\n\n"
+        "Проверьте, что бот добавлен в чат и имеет право отправлять сообщения, "
+        "затем включите площадку заново.",
+    )

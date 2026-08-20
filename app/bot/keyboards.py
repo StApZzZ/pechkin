@@ -263,13 +263,18 @@ def feed_card_kb(feed: Feed, with_back: bool = True) -> InlineKeyboardMarkup:
     b.button(text="⏱ Период", callback_data=FeedCb(action="period", id=feed.id))
     b.button(text="🔢 Новостей в теме", callback_data=FeedCb(action="items", id=feed.id))
     b.button(text="🌐 Язык", callback_data=FeedCb(action="lang", id=feed.id))
+    if feed.kind != "dm":
+        b.button(text="🧵 Топик форума", callback_data=FeedCb(action="thread", id=feed.id))
     b.button(text="▶️ Опубликовать сейчас", callback_data=FeedCb(action="run", id=feed.id))
     b.button(
         text="⏸ Выключить" if feed.enabled else "✅ Включить",
         callback_data=FeedCb(action="toggle", id=feed.id),
     )
     b.button(text="🗑 Удалить", callback_data=FeedCb(action="del", id=feed.id))
-    b.adjust(2, 2, 2, 1, 2)
+    if feed.kind == "dm":
+        b.adjust(2, 2, 2, 1, 2)
+    else:
+        b.adjust(2, 2, 2, 1, 1, 2)  # у чатов добавляется кнопка топика
     if with_back and feed.kind != "dm":
         b.row(
             InlineKeyboardButton(
@@ -420,6 +425,25 @@ def feed_language_kb(feed: Feed) -> InlineKeyboardMarkup:
         InlineKeyboardButton(
             text="◀️ Назад", callback_data=FeedCb(action="open", id=feed.id).pack()
         ),
+    )
+    return b.as_markup()
+
+
+def feed_thread_kb(feed: Feed) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(
+        text="✍️ Указать топик", callback_data=FeedCb(action="threadset", id=feed.id)
+    )
+    if feed.thread_id:
+        b.button(
+            text="🚫 Убрать (писать в общий поток)",
+            callback_data=FeedCb(action="threadclear", id=feed.id),
+        )
+    b.adjust(1)
+    b.row(
+        InlineKeyboardButton(
+            text="◀️ Назад", callback_data=FeedCb(action="open", id=feed.id).pack()
+        )
     )
     return b.as_markup()
 

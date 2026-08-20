@@ -14,6 +14,7 @@ class FeedFlow(StatesGroup):
     add_place = State()   # ждём выбор чата кнопкой либо ID чата текстом
     custom_time = State()      # ввод своего времени ЧЧ:ММ
     custom_language = State()  # ввод своего языка саммари
+    custom_thread = State()    # ввод топика форума (ссылка или номер)
 
 
 class AdminFlow(StatesGroup):

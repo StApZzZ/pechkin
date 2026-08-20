@@ -361,8 +361,15 @@ async def create_feed(
     kind: str,
     chat_title: str = "",
     topic_ids: list[int] | None = None,
+    thread_id: int | None = None,
 ) -> Feed:
-    feed = Feed(chat_id=chat_id, owner_id=owner_id, kind=kind, chat_title=chat_title)
+    feed = Feed(
+        chat_id=chat_id,
+        owner_id=owner_id,
+        kind=kind,
+        chat_title=chat_title,
+        thread_id=thread_id,
+    )
     s.add(feed)
     await s.flush()
     for tid in topic_ids or []:

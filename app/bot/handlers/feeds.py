@@ -19,6 +19,7 @@ from ..common import (
     feed_card_text,
     is_admin,
     is_chat_admin,
+    parse_topic_ref,
     safe_edit,
 )
 from ..states import FeedFlow
@@ -109,6 +110,8 @@ async def cmd_setup(message: Message, state: FSMContext) -> None:
     if not await is_chat_admin(message.bot, message.chat.id, message.from_user.id):
         await message.answer(texts.SETUP_NOT_ADMIN)
         return
+    # команда отправлена внутри топика форума — привязываемся к нему
+    thread_id = message.message_thread_id if message.is_topic_message else None
     async with db.session() as s:
         feed = await repo.feed_for_chat(s, message.chat.id)
         if feed is None:
@@ -120,16 +123,25 @@ async def cmd_setup(message: Message, state: FSMContext) -> None:
                 kind="chat",
                 chat_title=message.chat.title or str(message.chat.id),
                 topic_ids=topic_ids,
+                thread_id=thread_id,
             )
             await _reschedule(feed)
-        elif message.chat.title and feed.chat_title != message.chat.title:
-            feed.chat_title = message.chat.title
+        else:
+            if message.chat.title and feed.chat_title != message.chat.title:
+                feed.chat_title = message.chat.title
+            if thread_id is not None:
+                feed.thread_id = thread_id
         await s.commit()
         feed_id = feed.id
+    note = (
+        f"🧵 Выпуск будет уходить в этот топик (<code>{thread_id}</code>).\n\n"
+        if thread_id is not None
+        else ""
+    )
     view = await _feed_view(feed_id)
     if view:
         text, markup = view
-        await message.answer(text, reply_markup=markup)
+        await message.answer(note + text, reply_markup=markup)
 
 
 # --- Добавление площадки из лички ---
@@ -203,6 +215,21 @@ async def _create_place(message: Message, chat_id: int, title: str) -> None:
     if view:
         text, markup = view
         await message.answer(text, reply_markup=markup)
+
+
+@router.message(F.migrate_to_chat_id)
+async def chat_upgraded(message: Message) -> None:
+    """Обычную группу превратили в супергруппу — у чата новый id."""
+    async with db.session() as s:
+        feed = await repo.feed_for_chat(s, message.chat.id)
+        if feed is None:
+            return
+        feed.chat_id = message.migrate_to_chat_id
+        await s.commit()
+    log.info(
+        "Площадка %s переехала: %s → %s",
+        feed.id, message.chat.id, message.migrate_to_chat_id,
+    )
 
 
 @router.my_chat_member()
@@ -605,6 +632,108 @@ async def got_custom_language(message: Message, state: FSMContext) -> None:
         await s.commit()
     await message.answer(
         f"✅ Язык саммари: <b>{html.escape(language)}</b>.",
+        reply_markup=kb.main_menu(await is_admin(message.from_user.id)),
+    )
+    view = await _feed_view(feed_id)
+    if view:
+        text, markup = view
+        await message.answer(text, reply_markup=markup)
+
+
+THREAD_INTRO = (
+    "🧵 <b>Топик форума</b>\n\n"
+    "Если чат — форум (супергруппа с темами), выпуск можно слать в конкретный "
+    "топик, а не в общий поток.\n\n"
+    "Сейчас: {current}\n\n"
+    "Самый простой способ: отправьте <code>/setup</code> прямо в нужном топике — "
+    "бот привяжется к нему сам. Либо пришлите сюда ссылку на топик "
+    "(<code>https://t.me/c/3947918213/2</code>) или его номер."
+)
+
+
+def _thread_text(feed: Feed) -> str:
+    current = (
+        f"топик <code>{feed.thread_id}</code>" if feed.thread_id else "общий поток чата"
+    )
+    return THREAD_INTRO.format(current=current)
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "thread"))
+async def cb_thread(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    await safe_edit(cb, _thread_text(feed), kb.feed_thread_kb(feed))
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "threadclear"))
+async def cb_thread_clear(cb: CallbackQuery, callback_data: kb.FeedCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    async with db.session() as s:
+        row = await repo.get_feed(s, feed.id)
+        if row is None:
+            return
+        row.thread_id = None
+        await s.commit()
+        feed = row
+    await safe_edit(cb, _thread_text(feed), kb.feed_thread_kb(feed))
+    await cb.answer("Пишем в общий поток")
+
+
+@router.callback_query(kb.FeedCb.filter(F.action == "threadset"))
+async def cb_thread_set(
+    cb: CallbackQuery, callback_data: kb.FeedCb, state: FSMContext
+) -> None:
+    if await _load(cb, callback_data.id) is None:
+        return
+    await state.set_state(FeedFlow.custom_thread)
+    await state.update_data(feed_id=callback_data.id)
+    await cb.message.answer(
+        "🧵 Пришлите ссылку на топик или его номер.\n"
+        "Ссылку берите из любого сообщения в топике: «Копировать ссылку».",
+        reply_markup=kb.cancel_kb(),
+    )
+    await cb.answer()
+
+
+@router.message(FeedFlow.custom_thread, F.text)
+async def got_thread(message: Message, state: FSMContext) -> None:
+    chat_id, thread_id = parse_topic_ref(message.text)
+    if thread_id is None:
+        await message.answer(
+            "Не разобрал. Пришлите ссылку вида "
+            "<code>https://t.me/c/3947918213/2</code> или просто номер топика."
+        )
+        return
+    data = await state.get_data()
+    feed_id = int(data.get("feed_id") or 0)
+    async with db.session() as s:
+        feed = await repo.get_feed(s, feed_id)
+        if feed is None:
+            await state.clear()
+            await message.answer("Площадка удалена.")
+            return
+        if not await can_manage_feed(message.bot, message.from_user.id, feed):
+            await state.clear()
+            await message.answer("⛔ Нет прав на эту площадку.")
+            return
+        if chat_id is not None and chat_id != feed.chat_id:
+            # ссылка из другого чата: молча переносить публикации туда нельзя
+            await message.answer(
+                f"⚠️ Эта ссылка ведёт в другой чат (<code>{chat_id}</code>), "
+                f"а площадка настроена на <code>{feed.chat_id}</code>.\n"
+                "Добавьте тот чат отдельной площадкой либо пришлите ссылку "
+                "из этого."
+            )
+            return
+        feed.thread_id = thread_id
+        await s.commit()
+    await state.clear()
+    await message.answer(
+        f"✅ Выпуск будет уходить в топик <code>{thread_id}</code>.",
         reply_markup=kb.main_menu(await is_admin(message.from_user.id)),
     )
     view = await _feed_view(feed_id)

@@ -8,6 +8,7 @@ from aiogram import Bot
 from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramForbiddenError,
+    TelegramMigrateToChat,
     TelegramRetryAfter,
 )
 
@@ -188,15 +189,18 @@ async def _localized_summaries(
     return {item.id: text for item, text in zip(items, translated)}
 
 
-async def send_pages(bot: Bot, chat_id: int, pages: list[str]) -> None:
+async def send_pages(
+    bot: Bot, chat_id: int, pages: list[str], thread_id: int | None = None
+) -> None:
     import asyncio
 
+    extra = {"message_thread_id": thread_id} if thread_id else {}
     for page in pages:
         try:
-            await bot.send_message(chat_id, page)
+            await bot.send_message(chat_id, page, **extra)
         except TelegramRetryAfter as e:
             await asyncio.sleep(e.retry_after + 1)
-            await bot.send_message(chat_id, page)
+            await bot.send_message(chat_id, page, **extra)
 
 
 async def publish(bot: Bot, feed_id: int, mark: bool = True) -> int:
@@ -205,13 +209,24 @@ async def publish(bot: Bot, feed_id: int, mark: bool = True) -> int:
         feed = await repo.get_feed(s, feed_id)
         if feed is None:
             return 0
-        chat_id, owner_id = feed.chat_id, feed.owner_id
+        chat_id, owner_id, thread_id = feed.chat_id, feed.owner_id, feed.thread_id
     pages, used = await build_for_feed(feed)
     if not pages:
         log.info("Площадка %s: свежих новостей нет, выпуск пропущен", feed_id)
         return 0
     try:
-        await send_pages(bot, chat_id, pages)
+        await send_pages(bot, chat_id, pages, thread_id)
+    except TelegramMigrateToChat as e:
+        # обычную группу превратили в супергруппу — у неё новый chat_id,
+        # старый больше не работает; переезжаем и досылаем выпуск
+        chat_id = e.migrate_to_chat_id
+        log.info("Площадка %s переехала в чат %s", feed_id, chat_id)
+        async with db.session() as s:
+            row = await repo.get_feed(s, feed_id)
+            if row is not None:
+                row.chat_id = chat_id
+            await s.commit()
+        await send_pages(bot, chat_id, pages, thread_id)
     except TelegramForbiddenError as e:
         log.warning("Нет доступа к чату %s: %s", chat_id, e)
         await _disable_feed(bot, feed_id, owner_id, str(e))

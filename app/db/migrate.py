@@ -14,6 +14,7 @@ log = logging.getLogger(__name__)
 # (таблица, колонка, тип) — только добавление, ничего разрушающего
 NEW_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("feeds", "language", "VARCHAR(32)"),
+    ("feeds", "thread_id", "BIGINT"),
 )
 
 

@@ -1,6 +1,7 @@
 """Общие помощники хендлеров: права, карточки, безопасное редактирование."""
 import html
 import logging
+import re
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
@@ -14,6 +15,28 @@ from ..digest import feed_items_per_topic, feed_language, feed_period
 from ..timeutil import fmt_local, humanize_days, parse_times
 
 log = logging.getLogger(__name__)
+
+
+# t.me/c/<внутренний id>/<топик>[/<сообщение>] и t.me/<username>/<топик>[/…]
+TOPIC_LINK_RE = re.compile(
+    r"t\.me/(?:c/(?P<internal>\d+)|(?P<username>[A-Za-z]\w{3,31}))/(?P<thread>\d+)"
+)
+
+
+def parse_topic_ref(text: str) -> tuple[int | None, int | None]:
+    """(chat_id, thread_id) из ссылки на топик либо из голого номера.
+
+    chat_id возвращается только для ссылок вида t.me/c/… — по ним видно, в тот
+    ли чат целится пользователь.
+    """
+    text = (text or "").strip()
+    if text.isdigit():
+        return None, int(text)
+    m = TOPIC_LINK_RE.search(text)
+    if m is None:
+        return None, None
+    chat_id = int(f"-100{m.group('internal')}") if m.group("internal") else None
+    return chat_id, int(m.group("thread"))
 
 
 def is_super(user_id: int) -> bool:
@@ -83,7 +106,8 @@ def feed_card_text(feed: Feed, topics: list[Topic]) -> str:
         f"{icon} <b>{html.escape(title)}</b>",
     ]
     if feed.kind != "dm":
-        lines.append(f"ID чата: <code>{feed.chat_id}</code>")
+        thread = f" · топик <code>{feed.thread_id}</code>" if feed.thread_id else ""
+        lines.append(f"ID чата: <code>{feed.chat_id}</code>{thread}")
     lines += [
         "",
         f"🗂 Темы ({len(topics)}): {topics_line(topics)}",

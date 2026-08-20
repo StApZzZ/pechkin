@@ -141,6 +141,8 @@ class Feed(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     chat_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    # топик форума (message_thread_id); None — общий поток чата
+    thread_id: Mapped[int | None] = mapped_column(BigInteger)
     chat_title: Mapped[str] = mapped_column(String(256), default="")
     kind: Mapped[str] = mapped_column(String(8), default="chat")  # dm | chat
     owner_id: Mapped[int] = mapped_column(BigInteger, index=True)

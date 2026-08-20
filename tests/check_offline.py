@@ -217,7 +217,8 @@ def test_keyboards() -> None:
         kb.my_topics_kb(topics[1:], True), kb.confirm_topic_delete_kb(2), kb.request_kb(1),
         kb.feeds_list_kb([feed]), kb.feed_card_kb(feed), kb.feed_topics_kb(1, topics, {1}),
         kb.feed_times_kb(feed), kb.feed_days_kb(feed), kb.feed_period_kb(feed),
-        kb.feed_items_kb(feed), kb.feed_language_kb(feed), kb.feed_delete_kb(1),
+        kb.feed_items_kb(feed), kb.feed_language_kb(feed), kb.feed_thread_kb(feed),
+        kb.feed_delete_kb(1),
         kb.admin_menu_kb(2, True),
         kb.admin_back_kb(), kb.admin_topics_kb(topics), kb.admin_topic_kb(topics[0]),
         kb.admin_topic_delete_kb(1), kb.admin_sources_kb([source]), kb.admin_source_kb(source),
@@ -229,7 +230,7 @@ def test_keyboards() -> None:
         for markup in markups if hasattr(markup, "inline_keyboard")
         for row in markup.inline_keyboard for button in row
     ]
-    check(f"собрано клавиатур: {len(markups)}", len(markups) == 30)
+    check(f"собрано клавиатур: {len(markups)}", len(markups) == 31)
     check("callback_data влезает в 64 байта", max(len(p.encode()) for p in payloads) <= 64)
 
 
@@ -249,6 +250,22 @@ async def test_language() -> None:
     check("ИИ выключен — перевод не ломает выпуск", kept == ["Вышло ядро Linux"])
     await params.reset("ai_enabled")
     check("язык попал в промпт разбора", "русский" in classify.system_prompt())
+
+
+def test_topic_links() -> None:
+    print("\n🧵 Топики форума")
+    from app.bot.common import parse_topic_ref
+
+    cases = {
+        "https://t.me/c/3947918213/2": (-1003947918213, 2),
+        "t.me/c/3947918213/2/15": (-1003947918213, 2),
+        "https://t.me/mychat/5/9": (None, 5),
+        "7": (None, 7),
+        "просто текст": (None, None),
+    }
+    for text, expected in cases.items():
+        check(f"разбор «{text[:34]}»", parse_topic_ref(text) == expected,
+              str(parse_topic_ref(text)))
 
 
 async def test_handlers() -> None:
@@ -333,6 +350,20 @@ async def test_handlers() -> None:
         group_feed = await repo.feed_for_chat(s, GROUP)
     check("/setup в группе создаёт площадку", group_feed is not None and any("Группа" in t for t in out))
 
+    out = await feed_update(message_update(
+        "/setup", uid=TESTADMIN, chat_id=GROUP, chat_type="supergroup",
+        message_thread_id=2, is_topic_message=True,
+    ))
+    async with db.session() as s:
+        group_feed = await repo.feed_for_chat(s, GROUP)
+    check("/setup в топике привязывает топик", group_feed.thread_id == 2,
+          any("топик" in t for t in out) and "с пояснением")
+
+    await feed_update(callback_update(f"f|threadclear|{group_feed.id}|", uid=TESTADMIN))
+    async with db.session() as s:
+        group_feed = await repo.feed_for_chat(s, GROUP)
+    check("топик снимается кнопкой", group_feed.thread_id is None)
+
     out = await feed_update(message_update("⚙️ Админка"))
     check("админка открывается супер-админом", any("Админка" in t for t in out))
     await feed_update(callback_update("pr:edit:items_per_topic"))
@@ -375,6 +406,7 @@ async def main() -> int:
     await test_classify()
     await test_params()
     test_keyboards()
+    test_topic_links()
     await test_language()
     await test_handlers()
 

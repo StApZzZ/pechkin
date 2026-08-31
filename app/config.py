@@ -74,6 +74,8 @@ class Settings(BaseSettings):
     digest_footer: str = "Для изучения всех новостей можно перейти в @{bot}"
     digest_show_summary: bool = True
     digest_show_overview: bool = True
+    digest_show_day_overview: bool = True
+    digest_collapse_quotes: bool = True
     sent_history_days: int = 30
 
     # --- Тестовая площадка (создаётся при первом старте, если задана) ---

@@ -52,6 +52,7 @@ GROUP = -1001234567890
 failures: list[str] = []
 sent: list[tuple[str, int, str]] = []
 deleted: list[tuple[int, int]] = []
+threads: list[int | None] = []
 alerts: list[str] = []
 
 
@@ -71,6 +72,7 @@ class FakeSession(BaseSession):
         yield b""
 
     fail_thread: int | None = None  # топик, который «не найден»
+    fail_expandable: bool = False  # сервер на Bot API < 7.4
     chat_admins: set[int] = {SUPER, TESTADMIN}  # админы чата глазами Telegram
 
     async def make_request(self, bot, method, timeout=None):
@@ -86,7 +88,19 @@ class FakeSession(BaseSession):
             raise TelegramBadRequest(
                 method=method, message="Bad Request: message thread not found"
             )
+        if (
+            name == "SendMessage"
+            and self.fail_expandable
+            and "<blockquote expandable>" in payload.get("text", "")
+        ):
+            from aiogram.exceptions import TelegramBadRequest
+
+            raise TelegramBadRequest(
+                method=method,
+                message="Bad Request: can't parse entities: Unsupported start tag",
+            )
         if name in ("SendMessage", "EditMessageText"):
+            threads.append(payload.get("message_thread_id"))
             sent.append((name, payload.get("chat_id"), payload.get("text", "")))
             return Message.model_construct(
                 message_id=len(sent),
@@ -283,41 +297,247 @@ async def test_render() -> None:
     items = [
         NewsItem(id=1, title="Retries didn't make GitHub resilient",
                  url="https://example.com/a?x=1&y=2", source_title="DEV Community",
-                 summary="Сбой GitHub растянулся почти на восемь часов."),
-        NewsItem(id=2, title="Танец с NFS", url="https://example.com/b",
+                 summary="Сбой GitHub растянулся почти на восемь часов, потому что "
+                         "агрессивные повторы запросов перегрузили инфраструктуру."),
+        NewsItem(id=2, title="A Symlink Swap Is Not a Zero-Downtime Deploy",
+                 url="https://example.com/b", source_title="DEV Community",
+                 summary="Автор показывает, почему атомарная смена симлинка не "
+                         "устраняет ошибки 502 при перезапуске приложения."),
+        NewsItem(id=3, title="Танец с NFS", url="https://example.com/c",
                  source_title="", summary=""),
     ]
     block = digest.Block(topic=topic, items=items, total=38)
     text = digest.render_block(block, True, overview="Сегодня в фокусе архитектурные ловушки")
 
     check("шапка темы с эмодзи", text.startswith("🛠 <b>Девопс</b>"))
-    check("обзорная фраза под шапкой",
-          "<b>Сегодня в фокусе архитектурные ловушки</b>" in text)
-    check("каждая новость — цитата", text.count("<blockquote>") == 2)
+    check("обзорная фраза под шапкой курсивом",
+          "<i>Сегодня в фокусе архитектурные ловушки</i>" in text)
+    check("каждая новость — своя цитата", text.count("<blockquote>") == 3)
     check("новости разделены пустой строкой", "</blockquote>\n\n<blockquote>" in text)
     check(
         "сначала описание, потом источник со ссылкой",
-        '1. Сбой GitHub растянулся почти на восемь часов · '
+        '1. Сбой GitHub растянулся почти на восемь часов, потому что агрессивные '
+        'повторы запросов перегрузили инфраструктуру · '
         '<a href="https://example.com/a?x=1&amp;y=2">DEV Community</a>' in text,
     )
-    check("без сути в дело идёт заголовок", "2. Танец с NFS · " in text)
+    check("без сути в дело идёт заголовок", "3. Танец с NFS · " in text)
     check("безымянный источник не остаётся без ссылки", ">источник</a>" in text)
-    check("счётчик темы на месте", text.rstrip().endswith("└ Всего новостей: 38"))
+    check("счётчик показывает, сколько скрыто",
+          text.rstrip().endswith("└ Показано 3 из 38"))
+
+    folded = digest.render_block(block, True, collapse=True)
+    check("свёрнутый раздел — одна раскрывающаяся цитата",
+          folded.count("<blockquote") == 1 and digest.EXPANDABLE in folded)
+    check("вложенных цитат не бывает", "<blockquote" not in folded[
+        folded.index(digest.EXPANDABLE) + len(digest.EXPANDABLE):folded.index("</blockquote>")])
+    check("внутри свёрнутой цитаты новости разделены пустой строкой",
+          "инфраструктуру · " in folded and "\n\n3. Танец с NFS" in folded)
+    check("ссылка и счётчик не теряются при свёртке",
+          '<a href="https://example.com/c">' in folded
+          and folded.rstrip().endswith("└ Показано 3 из 38"))
+    check("цитата открывается вплотную к тексту",
+          digest.EXPANDABLE + "1." in folded)
+
+    check("тег свёртки — голое слово, как в Bot API 7.4",
+          digest.EXPANDABLE == "<blockquote expandable>")
+
+    # пороги свёртки проверяем поодиночке: иначе любой из них можно снять и
+    # никто не заметит — второй прикроет
+    big = NewsItem(id=80, title="Большая новость", url="https://example.com/z",
+                   source_title="Информационная безопасность и всё такое",
+                   summary="Очень подробное описание новости, которое само по себе "
+                           "длиннее порога сворачивания и занимает несколько строк "
+                           "на экране телефона, но остаётся единственным пунктом "
+                           "своего раздела и потому прятать его не за чем совсем.")
+    one_long = digest.Block(topic=topic, items=[big], total=1)
+    check("длинную, но одну новость не сворачиваем",
+          digest._page_size(digest._item_line(1, big, True, None)) >= digest.COLLAPSE_MIN_CHARS
+          and digest.EXPANDABLE not in digest.render_block(one_long, True, collapse=True))
+    tiny = [NewsItem(id=90 + n, title="Вышел Go 1.27", url=f"https://e.com/{n}",
+                     source_title="Хабр", summary="") for n in range(3)]
+    short_block = digest.Block(topic=topic, items=tiny, total=3)
+    body = digest.render_block(short_block, True, collapse=True)
+    check("три коротких новости сворачивать не за чем",
+          digest._page_size("\n\n".join(
+              digest._item_line(n, i, True, None) for n, i in enumerate(tiny, 1)
+          )) < digest.COLLAPSE_MIN_CHARS and digest.EXPANDABLE not in body)
+
+    poison = NewsItem(id=99, title="<b>Взлом</b> & Co",
+                      url="https://e.com/?a=1&b=<2>", source_title="Q&A <i>Weekly</i>",
+                      summary="Утечка <script>alert(1)</script> & прочее")
+    dirty = digest.render_block(
+        digest.Block(topic=TopicModel(id=8, slug="x", title="AI & <ML>", emoji="🤖<"),
+                     items=[poison], total=1),
+        True, overview="Обзор <b>дня</b> & ночи")
+    check("суть новости экранируется",
+          "Утечка &lt;script&gt;alert(1)&lt;/script&gt; &amp; прочее" in dirty)
+    check("название источника экранируется", "Q&amp;A &lt;i&gt;Weekly&lt;/i&gt;" in dirty)
+    check("тема и её эмодзи экранируются",
+          "🤖&lt; <b>AI &amp; &lt;ML&gt;</b>" in dirty)
+    check("обзорная фраза раздела экранируется",
+          "<i>Обзор &lt;b&gt;дня&lt;/b&gt; &amp; ночи</i>" in dirty)
+    check("адрес новости экранируется", 'href="https://e.com/?a=1&amp;b=&lt;2&gt;"' in dirty)
+    check("чужой текст не приносит своей разметки",
+          _tags(dirty) == {"b", "/b", "i", "/i", "a", "/a", "blockquote", "/blockquote"})
+
+    poisoned_page = digest.render(
+        [digest.Block(topic=topic, items=[poison], total=1)],
+        "Топ <тем>", "", 24, day_overview="День <b>шумный</b> & длинный",
+        overviews={7: "Раздел <i>дня</i>"},
+    )[0]
+    check("саммари дня экранируется",
+          "💡 <b>День &lt;b&gt;шумный&lt;/b&gt; &amp; длинный</b>" in poisoned_page)
 
     empty = digest.render_block(digest.Block(topic=topic, items=[], total=0), True)
-    check("пустая тема не ломает вёрстку", "новых новостей нет" in empty)
+    check("пустая тема не ломает вёрстку",
+          "новых новостей нет" in empty and "blockquote" not in empty)
 
-    pages = digest.render([block] * 40, "Топ тем", "подпись {bot}", 24)
+    pages = digest.render([block] * 40, "Топ тем", "подпись {bot}", 24,
+                          day_overview="День тихий", collapse=True)
     check("длинный выпуск режется на сообщения", len(pages) > 1)
-    check("страницы влезают в лимит Telegram", max(len(p) for p in pages) < 4096)
+    # меряем страницы независимо от digest: если бюджет снова начнут считать по
+    # html-строке, число страниц изменится, и это должно быть видно
+    sizes = [visible_len(p) for p in pages]
+    check("страницы влезают в лимит Telegram", max(sizes) < 4096, f"максимум {max(sizes)}")
+    check("страницы набираются под бюджет, а не дробятся зря",
+          min(sizes[:-1]) > digest.PAGE_LIMIT * 0.8, f"минимум {min(sizes[:-1])}")
+    check("разметки на странице меньше сотни сущностей",
+          max(p.count("<a href") + p.count("<blockquote") for p in pages) < 100)
+    tight = digest.render([block] * 40, "Топ тем", "П" * 900 + " {bot}", 24,
+                          day_overview="День тихий", collapse=True)
+    check("длинная подпись не выталкивает выпуск за лимит",
+          max(visible_len(p) for p in tight) < 4096,
+          f"максимум {max(visible_len(p) for p in tight)}")
+    # страховка на случай, когда раздел сам по себе больше бюджета страницы:
+    # подпись обязана уехать отдельным сообщением, а не вытолкнуть выпуск за 4096
+    fat = digest.Block(topic=topic, items=[big] * 14, total=99)
+    huge = digest.render([fat], "Топ тем", "П" * 900 + " {bot}", 24)
+    check("подпись не влезла — уходит отдельным сообщением",
+          len(huge) == 2 and huge[-1].startswith("П") and "📰" not in huge[-1])
+    check("ни одна страница не выходит за лимит",
+          max(visible_len(p) for p in huge) < 4096,
+          f"максимум {max(visible_len(p) for p in huge)}")
+
+    two = digest.render([block, block], "Топ тем", "", 24)[0]
+    check("граница раздела шире границы новости",
+          two.count("\n\n\n🛠") == 2 and "\n\n\n\n" not in two)
+    check("саммари дня — только в первом сообщении",
+          sum("💡" in p for p in pages) == 1)
     check("подпись только в последнем сообщении",
           pages[-1].endswith("подпись " + settings_bot_username()) and
           all("подпись" not in p for p in pages[:-1]))
+    check("цитаты не рвутся между сообщениями",
+          all(p.count("<blockquote") == p.count("</blockquote>") for p in pages))
+
+    danger = digest.render([], "Топ <тем>", "подпись <b>жирная</b> {bot}", 24)
+    check("шапка и подпись экранируются",
+          "&lt;тем&gt;" in danger[0] and "&lt;b&gt;" in danger[0])
 
     await params.set_value("ai_enabled", False)
-    blank = await classify.overview(["Девопс"], [["новость"]], "русский")
-    check("ИИ выключен — выпуск идёт без обзорных фраз", blank == [""])
+    day, blank = await classify.overview(["Девопс"], [["новость"]], "русский")
+    check("ИИ выключен — выпуск идёт без обзорных фраз", day == "" and blank == [""])
     await params.reset("ai_enabled")
+    await test_overview_ai()
+
+
+async def test_overview_ai() -> None:
+    """Разбор ответа ИИ: день и разделы читаются независимо друг от друга."""
+    from app import ai
+
+    calls: list[tuple[str, str]] = []
+    answer: dict = {}
+
+    async def fake_chain(system, user, schema):
+        calls.append((system, user))
+        return answer, "codex_cli"
+
+    original_complete, original_available = ai.complete_json, ai.any_available
+    ai.complete_json, ai.any_available = fake_chain, lambda: True
+    await params.set_value("ai_enabled", True)
+    try:
+        answer = {"day": "День тихий", "items": [{"i": 1, "text": "Про девопс"},
+                                                 {"i": 0, "text": "Про линукс"}]}
+        day, phrases = await classify.overview(["Линукс", "Девопс"],
+                                               [["а"], ["б"]], "русский")
+        check("день и разделы приходят одним запросом",
+              len(calls) == 1 and day == "День тихий"
+              and phrases == ["Про линукс", "Про девопс"])
+        check("язык площадки попал в запрос", "русский" in calls[0][1])
+
+        answer = {"items": [{"i": 0, "text": "Про линукс"}]}
+        day, phrases = await classify.overview(["Линукс"], [["а"]], "русский")
+        check("нет саммари дня — разделы всё равно на месте",
+              day == "" and phrases == ["Про линукс"])
+
+        answer = {"day": "День шумный", "items": "мусор"}
+        day, phrases = await classify.overview(["Линукс"], [["а"]], "русский")
+        check("мусор в разделах не отменяет саммари дня",
+              day == "День шумный" and phrases == [""])
+
+        answer = {"day": "Д" * 400, "items": []}
+        day, _ = await classify.overview(["Линукс"], [["а"]], "русский")
+        from app import digest as _d
+
+        check("слишком длинное саммари дня обрезается",
+              0 < len(day) <= _d.DAY_OVERVIEW_LIMIT, f"{len(day)} символов")
+
+        answer = {"day": None, "items": [{"i": 9, "text": "мимо"},
+                                         {"i": "x", "text": "мимо"}]}
+        day, phrases = await classify.overview(["Линукс"], [["а"]], "русский")
+        check("кривые номера разделов не роняют выпуск",
+              day == "" and phrases == [""])
+
+        async def broken(system, user, schema):
+            raise ai.AIError("провайдеры недоступны")
+
+        ai.complete_json = broken
+        day, phrases = await classify.overview(["Линукс"], [["а"]], "русский")
+        check("отказ ИИ — выпуск без фраз, но не поломка",
+              day == "" and phrases == [""])
+        # флаги обзоров: выключены оба — к ИИ не ходим вовсе
+        from app import digest as _d
+        from app.db.models import Feed as _Feed, NewsItem as _Item, Topic as _Topic
+
+        ai.complete_json = fake_chain
+        answer = {"day": "День", "items": [{"i": 0, "text": "Раздел"}]}
+        feed = _Feed(id=1, chat_id=-100, kind="chat", owner_id=1, times="09:00",
+                     days="0,1,2,3,4,5,6", enabled=True)
+        block = _d.Block(topic=_Topic(id=5, slug="l", title="Линукс", emoji="🐧"),
+                         items=[_Item(id=1, title="Т", url="https://e.com",
+                                      source_title="Хабр", summary="суть")],
+                         total=1)
+        table = []
+        for day_on in (True, False):
+            for topic_on in (True, False):
+                await params.set_value("digest_show_day_overview", day_on)
+                await params.set_value("digest_show_overview", topic_on)
+                calls.clear()
+                got_day, got_topics = await _d._overviews(feed, [block])
+                table.append((day_on, topic_on, bool(got_day), bool(got_topics), len(calls)))
+        await params.reset("digest_show_day_overview")
+        await params.reset("digest_show_overview")
+        check("флаги обзоров управляют выпуском по отдельности",
+              table == [(True, True, True, True, 1), (True, False, True, False, 1),
+                        (False, True, False, True, 1), (False, False, False, False, 0)],
+              str(table))
+    finally:
+        ai.complete_json, ai.any_available = original_complete, original_available
+        await params.reset("ai_enabled")
+
+
+def visible_len(page: str) -> int:
+    """Сколько символов увидит Telegram: без тегов, в UTF-16."""
+    import html as _html
+    import re as _re
+
+    plain = _html.unescape(_re.sub(r"<[^>]+>", "", page))
+    return len(plain.encode("utf-16-le")) // 2
+
+
+def _tags(page: str) -> set[str]:
+    import re as _re
+
+    return {t.split()[0] for t in _re.findall(r"<(/?[^>]+)>", page)}
 
 
 def settings_bot_username() -> str:
@@ -564,6 +784,7 @@ async def test_publish_to_topic(bot, session) -> None:
     from app import digest
     from app.db.models import NewsItem, NewsTopic
 
+    item_ids: list[int] = []
     async with db.session() as s:
         pool = await repo.global_topics(s)
         topic_id = pool[0].id
@@ -571,10 +792,13 @@ async def test_publish_to_topic(bot, session) -> None:
             item = await repo.add_item(s, NewsItem(
                 source_title="Тест", url=f"https://example.com/{n}",
                 url_hash=f"hash{n}", title_hash=f"th{n}", title=f"Новость {n}",
-                body="текст", summary="суть", importance=5,
+                body="текст", importance=5,
+                summary="Суть новости номер %s: подробное описание длиннее порога "
+                        "сворачивания, чтобы раздел было что прятать под кнопку" % n,
                 published_at=datetime.now(timezone.utc), classified=True,
             ))
             s.add(NewsTopic(news_id=item.id, topic_id=topic_id))
+            item_ids.append(item.id)
         feed = await repo.create_feed(s, chat_id=GROUP, owner_id=SUPER, kind="chat",
                                       chat_title="Форум", topic_ids=[topic_id],
                                       thread_id=42)
@@ -584,6 +808,54 @@ async def test_publish_to_topic(bot, session) -> None:
     before = len(sent)
     count = await digest.publish(bot, feed_id)
     check("выпуск ушёл в топик", count == 2 and len(sent) > before)
+    page = sent[before][2]
+    check("в топик уходит новая вёрстка",
+          page.startswith("📰 <b>") and "<blockquote" in page
+          and "└ Показано 2 из" in page,
+          page[:60])
+    check("выпуск свёрнут, как велит параметр",
+          params.get_bool("digest_collapse_quotes")
+          and "<blockquote expandable>" in page and "Суть новости номер 0" in page)
+
+    # тот же выпуск с выключенным сворачиванием — каждая новость своей цитатой
+    async with db.session() as s:
+        await repo.prune_sent(s, datetime.now(timezone.utc))
+        await s.commit()
+    await params.set_value("digest_collapse_quotes", False)
+    before = len(sent)
+    await digest.publish(bot, feed_id)
+    flat = sent[before][2]
+    await params.reset("digest_collapse_quotes")
+    check("параметр сворачивания правда читается из настроек",
+          "<blockquote expandable>" not in flat and flat.count("<blockquote>") == 2)
+
+    # «Показано N из M» обещает, что за кнопкой ещё M−N новостей: значит, M не
+    # должен считать то, что уже ушло в эту площадку или в соседний раздел
+    async with db.session() as s:
+        since = digest.period_since(24)
+        full = await repo.count_for_topic(s, topic_id, since)
+        rest = await repo.count_for_topic(s, topic_id, since, {i for i in item_ids[:1]})
+        blocks = await digest.collect_blocks(s, [await s.get(Topic, topic_id)], 24, 5,
+                                             {item_ids[0]})
+    check("счётчик не считает уже показанное",
+          full == 2 and rest == 1 and blocks[0].total == 1,
+          f"всего {full}, за вычетом показанного {rest}, в разделе {blocks[0].total}")
+
+    # сервер на Bot API < 7.4 не понимает раскрывающуюся цитату: выпуск важнее
+    # оформления, он должен дойти обычной цитатой и в тот же топик
+    async with db.session() as s:
+        await repo.prune_sent(s, datetime.now(timezone.utc))
+        await s.commit()
+    session.fail_expandable = True
+    before, thread_before = len(sent), len(threads)
+    count = await digest.publish(bot, feed_id)
+    session.fail_expandable = False
+    fallback = sent[before][2] if len(sent) > before else ""
+    check("старый Telegram не отменяет выпуск",
+          count == 2 and "<blockquote expandable>" not in fallback
+          and "<blockquote>" in fallback)
+    check("после отката выпуск остаётся в топике",
+          threads[thread_before:] and all(t == 42 for t in threads[thread_before:]))
 
     # топик исчез: выпуск всё равно должен дойти, привязка — сняться
     async with db.session() as s:

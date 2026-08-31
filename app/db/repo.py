@@ -145,7 +145,32 @@ async def create_topic(
     )
     s.add(topic)
     await s.flush()
+    if owner_id == GLOBAL:
+        await attach_to_default_feeds(s, topic.id)
     return topic
+
+
+async def attach_to_default_feeds(s: AsyncSession, topic_id: int) -> int:
+    """Новая общая тема сама попадает в площадки, где набор тем не меняли.
+
+    Площадка при создании получает все общие темы, поэтому «не меняли» — это
+    «в наборе есть все остальные общие темы». Если владелец что-то отключил,
+    набор у него свой, и новая тема туда не лезет: пусть включит руками.
+    """
+    others = {t.id for t in await global_topics(s)} - {topic_id}
+    rows = (await s.execute(select(FeedTopic.feed_id, FeedTopic.topic_id))).all()
+    picked: dict[int, set[int]] = {}
+    for feed_id, tid in rows:
+        picked.setdefault(feed_id, set()).add(tid)
+    added = 0
+    for feed_id in (await s.execute(select(Feed.id))).scalars().all():
+        chosen = picked.get(feed_id, set())
+        if topic_id in chosen or not others <= chosen:
+            continue
+        s.add(FeedTopic(feed_id=feed_id, topic_id=topic_id))
+        added += 1
+    await s.flush()
+    return added
 
 
 async def delete_topic(s: AsyncSession, topic_id: int) -> None:

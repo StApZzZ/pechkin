@@ -226,7 +226,8 @@ async def got_topic_keywords(message: Message, state: FSMContext) -> None:
         await s.commit()
         topic_id = topic.id
     await message.answer(
-        f"✅ Тема {emoji} <b>{html.escape(title)}</b> добавлена в общий пул.",
+        f"✅ Тема {emoji} <b>{html.escape(title)}</b> добавлена в общий пул "
+        "и в площадки, где набор тем не меняли.",
         reply_markup=kb.main_menu(True),
     )
     asyncio.create_task(_backfill(topic_id))
@@ -369,6 +370,9 @@ async def cb_request_decide(cb: CallbackQuery, callback_data: kb.ReqCb) -> None:
                     personal.position = max((t.position for t in pool), default=0) + 1
                     if personal.emoji in ("", PERSONAL_EMOJI):
                         personal.emoji = emoji
+                    # тема стала общей не через create_topic — площадки
+                    # добираем отдельно
+                    await repo.attach_to_default_feeds(s, personal.id)
                     topic_id = personal.id
                 else:
                     topic = await repo.create_topic(

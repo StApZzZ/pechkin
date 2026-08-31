@@ -877,6 +877,56 @@ async def test_publish_to_topic(bot, session) -> None:
         await s.commit()
 
 
+async def test_new_global_topic() -> None:
+    """Новая общая тема доезжает до площадок сама — но не ломает чужой набор."""
+    print("\n🗂 Новая общая тема")
+    async with db.session() as s:
+        pool = [t.id for t in await repo.global_topics(s)]
+        full = await repo.create_feed(s, chat_id=-100777001, owner_id=SUPER,
+                                      kind="chat", chat_title="Всё подряд",
+                                      topic_ids=pool)
+        picky = await repo.create_feed(s, chat_id=-100777002, owner_id=SUPER,
+                                       kind="chat", chat_title="Свой набор",
+                                       topic_ids=pool[:2])
+        full_id, picky_id = full.id, picky.id
+        await s.commit()
+
+    async with db.session() as s:
+        topic = await repo.create_topic(s, slug="qa-offline", title="QA",
+                                        keywords=["qa"], emoji="🗂")
+        new_id = topic.id
+        await s.commit()
+        in_full = await repo.feed_topic_ids(s, full_id)
+        in_picky = await repo.feed_topic_ids(s, picky_id)
+    check("нетронутая площадка получила новую тему", new_id in in_full)
+    check("площадку со своим набором не трогаем", new_id not in in_picky,
+          f"тем у неё {len(in_picky)}")
+
+    async with db.session() as s:
+        mine = await repo.create_topic(s, slug="my-offline", title="Личное",
+                                       keywords=["личное"], owner_id=SUPER)
+        mine_id = mine.id
+        await s.commit()
+        after = await repo.feed_topic_ids(s, full_id)
+    check("личная тема в чужие площадки не лезет", mine_id not in after)
+
+    # на SQLite внешние ключи выключены, каскад Postgres здесь не сработает —
+    # прибираем связи руками, иначе следующая площадка займёт освободившийся id
+    # и наткнётся на чужие строки
+    async with db.session() as s:
+        from sqlalchemy import delete as sa_delete
+
+        from app.db.models import FeedTopic
+
+        await repo.delete_topic(s, new_id)
+        await repo.delete_topic(s, mine_id)
+        await s.execute(sa_delete(FeedTopic).where(
+            FeedTopic.feed_id.in_([full_id, picky_id])))
+        await repo.delete_feed(s, full_id)
+        await repo.delete_feed(s, picky_id)
+        await s.commit()
+
+
 async def main() -> int:
     await db.init(os.environ["DATABASE_URL"])
     await params.load()
@@ -902,6 +952,7 @@ async def main() -> int:
     test_topic_links()
     await test_language()
     await test_render()
+    await test_new_global_topic()
     await test_handlers()
 
     print("\n" + ("💥 Провалено: " + ", ".join(failures) if failures else "✅ Все проверки пройдены"))

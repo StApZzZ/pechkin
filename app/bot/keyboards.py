@@ -104,6 +104,9 @@ def place_picker() -> ReplyKeyboardMarkup:
         can_post_stories=False,
         can_edit_stories=False,
         can_delete_stories=False,
+        # поле появилось в Bot API 7.10; без него свежая aiogram не собирает
+        # объект прав — обязательные поля она не подставляет по умолчанию
+        can_send_welcome_messages=False,
     )
     return ReplyKeyboardMarkup(
         keyboard=[

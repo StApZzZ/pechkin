@@ -245,3 +245,73 @@ async def translate(texts: list[str], language: str) -> list[str]:
             out[idx] = short_summary(text, 220)
     log.info("Перевод %s описаний на «%s» выполнил провайдер %s", len(texts), language, provider)
     return out
+
+
+# --- Обзорная фраза раздела ---
+
+OVERVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "i": {"type": "integer"},
+                    "text": {"type": "string"},
+                },
+            },
+        }
+    },
+}
+
+OVERVIEW_SYSTEM = (
+    "Ты — редактор новостного дайджеста. Тебе дают разделы выпуска и короткие "
+    "описания новостей в каждом. Ты пишешь по одной обзорной фразе на раздел: "
+    "по ней читатель решает, читать список целиком или пропустить. "
+    "Отвечаешь строго JSON без пояснений."
+)
+
+
+async def overview(
+    titles: list[str], sections: list[list[str]], language: str
+) -> list[str]:
+    """Обзорная фраза по каждому разделу выпуска.
+
+    Один запрос на весь выпуск. Если ИИ выключен или отказал — возвращаются
+    пустые строки: раздел останется без обзора, выпуск от этого не сломается.
+    """
+    empty = [""] * len(titles)
+    if not titles or not params.get_bool("ai_enabled") or not ai.any_available():
+        return empty
+    lines = []
+    for idx, (title, items) in enumerate(zip(titles, sections)):
+        lines.append(f"[{idx}] Раздел «{title}»:")
+        lines.extend(f"- {text}" for text in items if text.strip())
+    user = (
+        f"Язык фразы: «{language}».\n\n" + "\n".join(lines) + "\n\n"
+        "Верни объект с полем items — по элементу на каждый раздел: "
+        '{"items": [{"i": <номер раздела>, "text": "<обзорная фраза>"}]}\n'
+        "Правила: одна фраза до 180 символов, о чём именно сегодняшняя подборка "
+        "(общая тема, главный сюжет), без вводных «в этом выпуске» и без "
+        "перечисления заголовков. Ответь только JSON."
+    )
+    try:
+        data, provider = await ai.complete_json(OVERVIEW_SYSTEM, user, OVERVIEW_SCHEMA)
+    except Exception as e:
+        log.warning("Обзорные фразы не собрались (%s), выпуск идёт без них", e)
+        return empty
+    out = list(empty)
+    entries = data.get("items") if isinstance(data, dict) else None
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            idx = int(entry.get("i"))
+        except (TypeError, ValueError):
+            continue
+        text = str(entry.get("text") or "").strip()
+        if 0 <= idx < len(out) and text:
+            out[idx] = short_summary(text, 200)
+    log.info("Обзорные фразы для %s разделов собрал провайдер %s", len(titles), provider)
+    return out

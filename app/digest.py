@@ -37,6 +37,9 @@ PERMANENT_ERRORS = (
     "chat was deleted",
 )
 TITLE_LIMIT = 180
+SUMMARY_LIMIT = 220
+SOURCE_LIMIT = 40
+OVERVIEW_LIMIT = 220
 
 
 @dataclass
@@ -104,21 +107,35 @@ async def collect_blocks(
 
 
 def render_block(
-    block: Block, show_summary: bool, summaries: dict[int, str] | None = None
+    block: Block,
+    show_summary: bool,
+    summaries: dict[int, str] | None = None,
+    overview: str = "",
 ) -> str:
-    lines = [f"{block.topic.emoji} <b>{html.escape(block.topic.title)}</b>".strip()]
+    """Раздел выпуска: шапка темы, обзорная фраза и новости-цитаты.
+
+    Внутри новости порядок перевёрнут: сперва о чём она, и лишь потом источник
+    со ссылкой — так список читают, а не сканируют. Каждая новость завёрнута в
+    цитату, чтобы было видно, где кончается одна и начинается следующая.
+    """
+    parts = [f"{block.topic.emoji} <b>{html.escape(block.topic.title)}</b>".strip()]
+    if overview:
+        parts.append(f"<b>{html.escape(_clip(overview, OVERVIEW_LIMIT))}</b>")
     for n, item in enumerate(block.items, 1):
-        title = html.escape(_clip(item.title))
-        url = html.escape(item.url, quote=True)
-        source = html.escape(_clip(item.source_title, 40))
-        lines.append(f"{n}. <a href=\"{url}\">{title}</a>" + (f" · <i>{source}</i>" if source else ""))
         summary = (summaries or {}).get(item.id, item.summary)
-        if show_summary and summary:
-            lines.append(f"    {html.escape(_clip(summary, 220))}")
+        text = _clip(summary, SUMMARY_LIMIT) if show_summary and summary else ""
+        if not text:
+            text = _clip(item.title)
+        # точка перед разделителем «·» выглядит опечаткой, убираем
+        text = text[:-1] if text.endswith(".") else text
+        url = html.escape(item.url, quote=True)
+        source = _clip(item.source_title, SOURCE_LIMIT) or "источник"
+        link = f'<a href="{url}">{html.escape(source)}</a>'
+        parts.append(f"<blockquote>{n}. {html.escape(text)} · {link}</blockquote>")
     if not block.items:
-        lines.append("    новых новостей нет")
-    lines.append(f"    └ Всего новостей: {block.total}")
-    return "\n".join(lines)
+        parts.append("<blockquote>новых новостей нет</blockquote>")
+    parts.append(f"    └ Всего новостей: {block.total}")
+    return "\n\n".join(parts)
 
 
 def render(
@@ -128,6 +145,7 @@ def render(
     period_hours: int,
     show_summary: bool = True,
     summaries: dict[int, str] | None = None,
+    overviews: dict[int, str] | None = None,
 ) -> list[str]:
     """Собирает выпуск и режет его на сообщения по границам тем."""
     head = (
@@ -140,7 +158,9 @@ def render(
     pages: list[str] = []
     current = head
     for block in blocks:
-        chunk = render_block(block, show_summary, summaries)
+        chunk = render_block(
+            block, show_summary, summaries, (overviews or {}).get(block.topic.id, "")
+        )
         candidate = current + "\n\n" + chunk
         if len(candidate) > PAGE_LIMIT and current != head:
             pages.append(current)
@@ -164,13 +184,15 @@ async def build_for_feed(feed: Feed, skip_sent: bool = True) -> tuple[list[str],
         blocks = await collect_blocks(s, topics, period, per_topic, exclude)
     if not any(b.items for b in blocks):
         return [], []
+    summaries = await _localized_summaries(feed, blocks)
     pages = render(
         blocks,
         feed_header(feed),
         feed_footer(feed),
         period,
         params.get_bool("digest_show_summary"),
-        await _localized_summaries(feed, blocks),
+        summaries,
+        await _overviews(feed, blocks, summaries),
     )
     used = [item.id for b in blocks for item in b.items]
     return pages, used
@@ -193,6 +215,36 @@ async def _localized_summaries(
         return None
     translated = await classify.translate([i.summary for i in items], language)
     return {item.id: text for item, text in zip(items, translated)}
+
+
+async def _overviews(
+    feed: Feed, blocks: list[Block], summaries: dict[int, str] | None = None
+) -> dict[int, str]:
+    """Обзорная фраза по каждому разделу — чтобы понять, читать список или нет.
+
+    Один запрос к ИИ на весь выпуск. Отказал ИИ или он выключен — раздел просто
+    останется без обзорной фразы, выпуск от этого не пострадает.
+    """
+    if not params.get_bool("digest_show_overview"):
+        return {}
+    sections = [b for b in blocks if b.items]
+    if not sections:
+        return {}
+    texts = [
+        [
+            _clip((summaries or {}).get(i.id, i.summary) or i.title, SUMMARY_LIMIT)
+            for i in b.items
+        ]
+        for b in sections
+    ]
+    phrases = await classify.overview(
+        [b.topic.title for b in sections], texts, feed_language(feed)
+    )
+    return {
+        b.topic.id: phrase
+        for b, phrase in zip(sections, phrases)
+        if phrase.strip()
+    }
 
 
 async def send_pages(

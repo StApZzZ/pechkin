@@ -274,6 +274,58 @@ async def test_language() -> None:
     check("язык попал в промпт разбора", "русский" in classify.system_prompt())
 
 
+async def test_render() -> None:
+    print("\n🖋 Вёрстка выпуска")
+    from app import digest
+    from app.db.models import NewsItem, Topic as TopicModel
+
+    topic = TopicModel(id=7, slug="devops", title="Девопс", emoji="🛠")
+    items = [
+        NewsItem(id=1, title="Retries didn't make GitHub resilient",
+                 url="https://example.com/a?x=1&y=2", source_title="DEV Community",
+                 summary="Сбой GitHub растянулся почти на восемь часов."),
+        NewsItem(id=2, title="Танец с NFS", url="https://example.com/b",
+                 source_title="", summary=""),
+    ]
+    block = digest.Block(topic=topic, items=items, total=38)
+    text = digest.render_block(block, True, overview="Сегодня в фокусе архитектурные ловушки")
+
+    check("шапка темы с эмодзи", text.startswith("🛠 <b>Девопс</b>"))
+    check("обзорная фраза под шапкой",
+          "<b>Сегодня в фокусе архитектурные ловушки</b>" in text)
+    check("каждая новость — цитата", text.count("<blockquote>") == 2)
+    check("новости разделены пустой строкой", "</blockquote>\n\n<blockquote>" in text)
+    check(
+        "сначала описание, потом источник со ссылкой",
+        '1. Сбой GitHub растянулся почти на восемь часов · '
+        '<a href="https://example.com/a?x=1&amp;y=2">DEV Community</a>' in text,
+    )
+    check("без сути в дело идёт заголовок", "2. Танец с NFS · " in text)
+    check("безымянный источник не остаётся без ссылки", ">источник</a>" in text)
+    check("счётчик темы на месте", text.rstrip().endswith("└ Всего новостей: 38"))
+
+    empty = digest.render_block(digest.Block(topic=topic, items=[], total=0), True)
+    check("пустая тема не ломает вёрстку", "новых новостей нет" in empty)
+
+    pages = digest.render([block] * 40, "Топ тем", "подпись {bot}", 24)
+    check("длинный выпуск режется на сообщения", len(pages) > 1)
+    check("страницы влезают в лимит Telegram", max(len(p) for p in pages) < 4096)
+    check("подпись только в последнем сообщении",
+          pages[-1].endswith("подпись " + settings_bot_username()) and
+          all("подпись" not in p for p in pages[:-1]))
+
+    await params.set_value("ai_enabled", False)
+    blank = await classify.overview(["Девопс"], [["новость"]], "русский")
+    check("ИИ выключен — выпуск идёт без обзорных фраз", blank == [""])
+    await params.reset("ai_enabled")
+
+
+def settings_bot_username() -> str:
+    from app.config import settings
+
+    return settings.bot_username
+
+
 def test_topic_links() -> None:
     print("\n🧵 Топики форума")
     from app.bot.common import parse_topic_ref
@@ -577,6 +629,7 @@ async def main() -> int:
     test_keyboards()
     test_topic_links()
     await test_language()
+    await test_render()
     await test_handlers()
 
     print("\n" + ("💥 Провалено: " + ", ".join(failures) if failures else "✅ Все проверки пройдены"))

@@ -145,6 +145,12 @@ docker compose up -d --build
 
 ### Обновление боевого стенда
 
+Влитое в `main` уезжает на прод само: GitHub Actions
+([.github/workflows/deploy.yml](.github/workflows/deploy.yml)) прогоняет
+офлайн-проверку, заходит на сервер по SSH и запускает `scripts/update.sh`.
+Секреты репозитория — `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`,
+`DEPLOY_KNOWN_HOSTS` (вывод `ssh-keyscan <сервер>`). Тот же выкат руками:
+
 ```bash
 ssh root@<сервер> 'cd /opt/pechkin && ./scripts/update.sh'   # git pull + пересборка
 ```

@@ -279,14 +279,22 @@ async def link_topic(s: AsyncSession, news_id: int, topic_id: int) -> bool:
     return True
 
 
-async def count_for_topic(s: AsyncSession, topic_id: int, since: datetime) -> int:
-    return (
-        await s.execute(
-            select(func.count(NewsItem.id))
-            .join(NewsTopic, NewsTopic.news_id == NewsItem.id)
-            .where(NewsTopic.topic_id == topic_id, NewsItem.published_at >= since)
-        )
-    ).scalar_one()
+async def count_for_topic(
+    s: AsyncSession,
+    topic_id: int,
+    since: datetime,
+    exclude_ids: set[int] | None = None,
+) -> int:
+    """Сколько новостей темы за период. exclude_ids — те же исключения, что и
+    у items_for_topic: иначе выпуск обещает новости, которые уже показаны."""
+    q = (
+        select(func.count(NewsItem.id))
+        .join(NewsTopic, NewsTopic.news_id == NewsItem.id)
+        .where(NewsTopic.topic_id == topic_id, NewsItem.published_at >= since)
+    )
+    if exclude_ids:
+        q = q.where(NewsItem.id.notin_(exclude_ids))
+    return (await s.execute(q)).scalar_one()
 
 
 async def items_for_topic(

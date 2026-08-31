@@ -247,11 +247,12 @@ async def translate(texts: list[str], language: str) -> list[str]:
     return out
 
 
-# --- Обзорная фраза раздела ---
+# --- Обзорные фразы: про весь день и про каждый раздел ---
 
 OVERVIEW_SCHEMA = {
     "type": "object",
     "properties": {
+        "day": {"type": "string"},
         "items": {
             "type": "array",
             "items": {
@@ -261,48 +262,56 @@ OVERVIEW_SCHEMA = {
                     "text": {"type": "string"},
                 },
             },
-        }
+        },
     },
 }
 
 OVERVIEW_SYSTEM = (
     "Ты — редактор новостного дайджеста. Тебе дают разделы выпуска и короткие "
-    "описания новостей в каждом. Ты пишешь по одной обзорной фразе на раздел: "
-    "по ней читатель решает, читать список целиком или пропустить. "
-    "Отвечаешь строго JSON без пояснений."
+    "описания новостей в каждом. Ты пишешь обзорную фразу про весь выпуск и по "
+    "одной на каждый раздел: по ним читатель решает, читать список целиком или "
+    "пропустить. Отвечаешь строго JSON без пояснений."
 )
 
 
 async def overview(
     titles: list[str], sections: list[list[str]], language: str
-) -> list[str]:
-    """Обзорная фраза по каждому разделу выпуска.
+) -> tuple[str, list[str]]:
+    """(фраза про весь выпуск, фразы по разделам).
 
-    Один запрос на весь выпуск. Если ИИ выключен или отказал — возвращаются
-    пустые строки: раздел останется без обзора, выпуск от этого не сломается.
+    Один запрос на весь выпуск: и день, и разделы. Если ИИ выключен или отказал
+    — возвращаются пустые строки: выпуск уйдёт без обзоров, а не сломается.
+    Ответ разбирается по частям, поэтому кривой день не отменяет разделы и
+    наоборот.
     """
     empty = [""] * len(titles)
     if not titles or not params.get_bool("ai_enabled") or not ai.any_available():
-        return empty
+        return "", empty
     lines = []
     for idx, (title, items) in enumerate(zip(titles, sections)):
         lines.append(f"[{idx}] Раздел «{title}»:")
         lines.extend(f"- {text}" for text in items if text.strip())
     user = (
-        f"Язык фразы: «{language}».\n\n" + "\n".join(lines) + "\n\n"
-        "Верни объект с полем items — по элементу на каждый раздел: "
-        '{"items": [{"i": <номер раздела>, "text": "<обзорная фраза>"}]}\n'
-        "Правила: одна фраза до 180 символов, о чём именно сегодняшняя подборка "
-        "(общая тема, главный сюжет), без вводных «в этом выпуске» и без "
-        "перечисления заголовков. Ответь только JSON."
+        f"Язык фраз: «{language}».\n\n" + "\n".join(lines) + "\n\n"
+        "Верни объект: поле day — одна фраза про весь выпуск, поле items — по "
+        "элементу на каждый раздел:\n"
+        '{"day": "<про весь выпуск>", '
+        '"items": [{"i": <номер раздела>, "text": "<про раздел>"}]}\n'
+        "Правила: каждая фраза — до 180 символов, о чём именно сегодняшняя "
+        "подборка (общая тема, главный сюжет), без вводных «в этом выпуске» и "
+        "без перечисления заголовков. В day скажи, есть ли сегодня что-то "
+        "важное и стоит ли вообще открывать списки. Ответь только JSON."
     )
     try:
         data, provider = await ai.complete_json(OVERVIEW_SYSTEM, user, OVERVIEW_SCHEMA)
     except Exception as e:
         log.warning("Обзорные фразы не собрались (%s), выпуск идёт без них", e)
-        return empty
+        return "", empty
+    if not isinstance(data, dict):
+        return "", empty
+    day = short_summary(str(data.get("day") or "").strip(), 200)
     out = list(empty)
-    entries = data.get("items") if isinstance(data, dict) else None
+    entries = data.get("items")
     for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
@@ -314,4 +323,4 @@ async def overview(
         if 0 <= idx < len(out) and text:
             out[idx] = short_summary(text, 200)
     log.info("Обзорные фразы для %s разделов собрал провайдер %s", len(titles), provider)
-    return out
+    return day, out

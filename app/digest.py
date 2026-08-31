@@ -1,6 +1,8 @@
 """Сборка выпуска «Топ тем» и публикация его в площадку."""
+import asyncio
 import html
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -20,7 +22,14 @@ from .timeutil import fmt_date
 
 log = logging.getLogger(__name__)
 
+# Telegram считает лимит в 4096 по ВИДИМОМУ тексту: html-теги в него не входят,
+# а длина меряется в UTF-16. Поэтому страницу меряем так же (_page_size), иначе
+# из-за цитат и ссылок выпуск режется на вдвое большее число сообщений.
 PAGE_LIMIT = 3500  # запас до лимита Telegram в 4096 символов
+# Второй предел — число сущностей разметки: сервер держит около сотни на
+# сообщение, дальше приходит ENTITIES_TOO_LONG. Короткие заголовки без сути
+# упираются в него раньше, чем в лимит длины.
+ENTITY_LIMIT = 80
 THREAD_ERRORS = (
     "message thread not found",
     "topic_closed",
@@ -36,10 +45,33 @@ PERMANENT_ERRORS = (
     "chat_write_forbidden",
     "chat was deleted",
 )
+PARSE_ERRORS = ("can't parse entities", "unsupported start tag")
 TITLE_LIMIT = 180
 SUMMARY_LIMIT = 220
 SOURCE_LIMIT = 40
 OVERVIEW_LIMIT = 220
+DAY_OVERVIEW_LIMIT = 220
+FOOTER_LIMIT = 600
+# Раскрывающаяся цитата короче трёх строк выглядит как обычная и не показывает
+# кнопку: сворачивать раздел есть смысл, только если под кнопкой правда прячется
+# текст, иначе мы теряем границы новостей и не выигрываем ни строчки экрана.
+COLLAPSE_MIN_ITEMS = 2
+COLLAPSE_MIN_CHARS = 240
+EXPANDABLE = "<blockquote expandable>"
+# граница раздела должна читаться сильнее границы новости
+SECTION_GAP = "\n\n\n"
+
+_TAGS = re.compile(r"<[^>]+>")
+_OPEN_TAG = re.compile(r"<(?!/)")
+
+
+def _page_size(text: str) -> int:
+    """Длина видимого текста в UTF-16 — так лимит считает Telegram."""
+    return len(html.unescape(_TAGS.sub("", text)).encode("utf-16-le")) // 2
+
+
+def _entities(text: str) -> int:
+    return len(_OPEN_TAG.findall(text))
 
 
 @dataclass
@@ -92,7 +124,7 @@ async def collect_blocks(
     taken: set[int] = set(exclude_ids or ())
     blocks: list[Block] = []
     for topic in topics:
-        total = await repo.count_for_topic(s, topic.id, since)
+        total = await repo.count_for_topic(s, topic.id, since, taken)
         items = await repo.items_for_topic(
             s,
             topic.id,
@@ -106,36 +138,52 @@ async def collect_blocks(
     return blocks
 
 
+def _item_line(n: int, item: NewsItem, show_summary: bool, summaries) -> str:
+    """Пункт списка: сперва о чём новость, в конце — источник со ссылкой."""
+    summary = (summaries or {}).get(item.id, item.summary)
+    text = _clip(summary, SUMMARY_LIMIT) if show_summary and summary else ""
+    if not text:
+        text = _clip(item.title)
+    # точка перед разделителем «·» выглядит опечаткой, убираем
+    text = text[:-1] if text.endswith(".") else text
+    url = html.escape(item.url, quote=True)
+    source = _clip(item.source_title, SOURCE_LIMIT) or "источник"
+    return f'{n}. {html.escape(text)} · <a href="{url}">{html.escape(source)}</a>'
+
+
 def render_block(
     block: Block,
     show_summary: bool,
     summaries: dict[int, str] | None = None,
     overview: str = "",
+    collapse: bool = False,
 ) -> str:
     """Раздел выпуска: шапка темы, обзорная фраза и новости-цитаты.
 
     Внутри новости порядок перевёрнут: сперва о чём она, и лишь потом источник
-    со ссылкой — так список читают, а не сканируют. Каждая новость завёрнута в
-    цитату, чтобы было видно, где кончается одна и начинается следующая.
+    со ссылкой — так список читают, а не сканируют.
+
+    Цитата показывает, где кончается одна новость и начинается следующая.
+    Режима ровно два, и они несовместимы: либо каждая новость своей цитатой,
+    либо весь раздел одной раскрывающейся — вложенные цитаты Telegram молча
+    выбрасывает, не сообщая об ошибке.
     """
-    parts = [f"{block.topic.emoji} <b>{html.escape(block.topic.title)}</b>".strip()]
+    head = f"{html.escape(block.topic.emoji)} <b>{html.escape(block.topic.title)}</b>".strip()
     if overview:
-        parts.append(f"<b>{html.escape(_clip(overview, OVERVIEW_LIMIT))}</b>")
-    for n, item in enumerate(block.items, 1):
-        summary = (summaries or {}).get(item.id, item.summary)
-        text = _clip(summary, SUMMARY_LIMIT) if show_summary and summary else ""
-        if not text:
-            text = _clip(item.title)
-        # точка перед разделителем «·» выглядит опечаткой, убираем
-        text = text[:-1] if text.endswith(".") else text
-        url = html.escape(item.url, quote=True)
-        source = _clip(item.source_title, SOURCE_LIMIT) or "источник"
-        link = f'<a href="{url}">{html.escape(source)}</a>'
-        parts.append(f"<blockquote>{n}. {html.escape(text)} · {link}</blockquote>")
+        head += f"\n<i>{html.escape(_clip(overview, OVERVIEW_LIMIT))}</i>"
     if not block.items:
-        parts.append("<blockquote>новых новостей нет</blockquote>")
-    parts.append(f"    └ Всего новостей: {block.total}")
-    return "\n\n".join(parts)
+        return head + "\n<i>новых новостей нет</i>"
+
+    lines = [_item_line(n, item, show_summary, summaries)
+             for n, item in enumerate(block.items, 1)]
+    body = "\n\n".join(lines)
+    if collapse and len(lines) >= COLLAPSE_MIN_ITEMS and _page_size(body) >= COLLAPSE_MIN_CHARS:
+        quotes = f"{EXPANDABLE}{body}</blockquote>"
+    else:
+        quotes = "\n\n".join(f"<blockquote>{line}</blockquote>" for line in lines)
+    # счётчик всегда снаружи цитаты: в свёрнутом виде это единственный намёк,
+    # что за кнопкой осталось ещё сто новостей
+    return f"{head}\n\n{quotes}\n    └ Показано {len(lines)} из {block.total}"
 
 
 def render(
@@ -146,29 +194,44 @@ def render(
     show_summary: bool = True,
     summaries: dict[int, str] | None = None,
     overviews: dict[int, str] | None = None,
+    day_overview: str = "",
+    collapse: bool = False,
 ) -> list[str]:
     """Собирает выпуск и режет его на сообщения по границам тем."""
     head = (
         f"📰 <b>{html.escape(header)}</b>\n"
         f"<i>{fmt_date()} · за последние {period_hours} ч.</i>"
     )
+    if day_overview:
+        # маркер — эмодзи, а не слово: у площадки может быть свой язык
+        head += f"\n\n💡 <b>{html.escape(_clip(day_overview, DAY_OVERVIEW_LIMIT))}</b>"
     tail = ""
     if footer:
-        tail = "\n\n" + footer.replace("{bot}", settings.bot_username)
+        tail = "\n\n" + html.escape(
+            _clip(footer.replace("{bot}", settings.bot_username), FOOTER_LIMIT)
+        )
     pages: list[str] = []
     current = head
+    size, entities = _page_size(head), _entities(head)
     for block in blocks:
-        chunk = render_block(
-            block, show_summary, summaries, (overviews or {}).get(block.topic.id, "")
-        )
-        candidate = current + "\n\n" + chunk
-        if len(candidate) > PAGE_LIMIT and current != head:
+        chunk = render_block(block, show_summary, summaries,
+                             (overviews or {}).get(block.topic.id, ""), collapse)
+        add, ent = _page_size(SECTION_GAP + chunk), _entities(chunk)
+        if (size + add > PAGE_LIMIT or entities + ent > ENTITY_LIMIT) and current != head:
             pages.append(current)
-            current = chunk
+            current, size, entities = chunk, _page_size(chunk), ent
         else:
-            current = candidate
+            current += SECTION_GAP + chunk
+            size, entities = size + add, entities + ent
     pages.append(current)
-    pages[-1] = pages[-1] + tail
+    if tail:
+        # страница набирается под самый лимит, поэтому подпись, приклеенная
+        # вслепую, способна вытолкнуть последнее сообщение за 4096 — и тогда
+        # выпуск не досылается, а на следующем прогоне уходит заново
+        if _page_size(pages[-1]) + _page_size(tail) > PAGE_LIMIT:
+            pages.append(tail.lstrip("\n"))
+        else:
+            pages[-1] += tail
     return pages
 
 
@@ -185,6 +248,7 @@ async def build_for_feed(feed: Feed, skip_sent: bool = True) -> tuple[list[str],
     if not any(b.items for b in blocks):
         return [], []
     summaries = await _localized_summaries(feed, blocks)
+    day, overviews = await _overviews(feed, blocks, summaries)
     pages = render(
         blocks,
         feed_header(feed),
@@ -192,7 +256,9 @@ async def build_for_feed(feed: Feed, skip_sent: bool = True) -> tuple[list[str],
         period,
         params.get_bool("digest_show_summary"),
         summaries,
-        await _overviews(feed, blocks, summaries),
+        overviews,
+        day,
+        params.get_bool("digest_collapse_quotes"),
     )
     used = [item.id for b in blocks for item in b.items]
     return pages, used
@@ -219,17 +285,18 @@ async def _localized_summaries(
 
 async def _overviews(
     feed: Feed, blocks: list[Block], summaries: dict[int, str] | None = None
-) -> dict[int, str]:
-    """Обзорная фраза по каждому разделу — чтобы понять, читать список или нет.
+) -> tuple[str, dict[int, str]]:
+    """Обзорные фразы: одна про весь выпуск и по одной на раздел.
 
-    Один запрос к ИИ на весь выпуск. Отказал ИИ или он выключен — раздел просто
-    останется без обзорной фразы, выпуск от этого не пострадает.
+    Нужны, чтобы понять, стоит ли вообще открывать список. Один запрос к ИИ на
+    весь выпуск. Отказал ИИ или он выключен — фраз просто не будет, выпуск от
+    этого не пострадает.
     """
-    if not params.get_bool("digest_show_overview"):
-        return {}
+    day_on = params.get_bool("digest_show_day_overview")
+    topic_on = params.get_bool("digest_show_overview")
     sections = [b for b in blocks if b.items]
-    if not sections:
-        return {}
+    if not sections or not (day_on or topic_on):
+        return "", {}
     texts = [
         [
             _clip((summaries or {}).get(i.id, i.summary) or i.title, SUMMARY_LIMIT)
@@ -237,28 +304,45 @@ async def _overviews(
         ]
         for b in sections
     ]
-    phrases = await classify.overview(
+    day, phrases = await classify.overview(
         [b.topic.title for b in sections], texts, feed_language(feed)
     )
-    return {
+    overviews = {
         b.topic.id: phrase
         for b, phrase in zip(sections, phrases)
         if phrase.strip()
     }
+    return (day if day_on else ""), (overviews if topic_on else {})
+
+
+async def _send_one(bot: Bot, chat_id: int, text: str, extra: dict) -> None:
+    try:
+        await bot.send_message(chat_id, text, **extra)
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after + 1)
+        await bot.send_message(chat_id, text, **extra)
 
 
 async def send_pages(
     bot: Bot, chat_id: int, pages: list[str], thread_id: int | None = None
 ) -> None:
-    import asyncio
-
     extra = {"message_thread_id": thread_id} if thread_id else {}
+    plain = False  # сервер не понял раскрывающуюся цитату — остальные шлём без неё
     for page in pages:
+        if plain:
+            page = page.replace(EXPANDABLE, "<blockquote>")
         try:
-            await bot.send_message(chat_id, page, **extra)
-        except TelegramRetryAfter as e:
-            await asyncio.sleep(e.retry_after + 1)
-            await bot.send_message(chat_id, page, **extra)
+            await _send_one(bot, chat_id, page, extra)
+        except TelegramBadRequest as e:
+            # раскрывающиеся цитаты понимает Bot API 7.4 и новее; на сервере
+            # постарше выпуск важнее оформления — шлём обычной цитатой
+            if EXPANDABLE not in page or not any(
+                m in str(e).lower() for m in PARSE_ERRORS
+            ):
+                raise
+            log.warning("Раскрывающаяся цитата не принята (%s), шлю обычной", e)
+            plain = True
+            await _send_one(bot, chat_id, page.replace(EXPANDABLE, "<blockquote>"), extra)
 
 
 async def publish(bot: Bot, feed_id: int, mark: bool = True) -> int:

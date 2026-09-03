@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from bs4 import BeautifulSoup
 
-from . import HEADERS
+from . import HEADERS, TG_HOSTS
 
 log = logging.getLogger(__name__)
 
@@ -239,7 +239,7 @@ def is_fetchable(url: str) -> bool:
         host = parts.hostname.lower()
     except ValueError:
         return False
-    return host not in ("t.me", "telegram.me", "telegram.dog")
+    return host not in TG_HOSTS
 
 
 async def _read_capped(stream) -> bytes:

@@ -66,7 +66,9 @@ HELP_ADMIN = (
     "Быстрее — командами:\n"
     "/allsources — список источников бота\n"
     "/addsource <code>https://example.com/feed.xml</code> — добавить RSS/Atom\n"
-    "/addsource <code>@durov</code> — добавить публичный Telegram-канал\n"
+    "/addsource <code>https://t.me/durov</code> — добавить публичный "
+    "Telegram-канал (ссылкой или <code>@durov</code>)\n"
+    "Адресов в одном сообщении может быть много — по одному в строке.\n"
     "/admin — админка"
 )
 
@@ -131,14 +133,28 @@ SOURCES_INTRO = (
 SOURCE_ASK = (
     "📡 Пришлите адрес источника, который стоит читать:\n"
     "• ссылку на RSS/Atom-ленту — <code>https://example.com/feed.xml</code>\n"
-    "• либо @username публичного Telegram-канала\n\n"
-    "Бот проверит адрес и отправит заявку админам: одобрят — источник "
+    "• ссылку на публичный Telegram-канал — <code>https://t.me/durov</code> "
+    "или <code>@durov</code>\n\n"
+    "Можно сразу несколько — по одному адресу в строке.\n"
+    "Бот проверит адреса и отправит заявки админам: одобрят — источник "
     "появится у всех."
 )
 
-SOURCE_SENT = (
-    "📨 Заявка отправлена админам.\n"
-    "Одобрят — источник появится в списке, и его новости начнут приходить."
+SOURCE_ASK_ADMIN = (
+    "📡 Пришлите адрес источника:\n"
+    "• ссылку на RSS/Atom-ленту — <code>https://example.com/feed.xml</code>\n"
+    "• ссылку на публичный Telegram-канал — <code>https://t.me/durov</code> "
+    "или <code>@durov</code>\n\n"
+    "Можно сразу пачкой — по одному адресу в строке. Бот проверит каждый и "
+    "отчитается по всем."
+)
+
+# Подсказка после неудачи: что вообще годится в источники. Одна на обе
+# стороны — и на заявку пользователя, и на добавление админом.
+SOURCE_HINT = (
+    "Нужна ссылка на публичную RSS/Atom-ленту "
+    "(<code>https://example.com/feed.xml</code>) или на публичный "
+    "Telegram-канал (<code>https://t.me/durov</code>, <code>@durov</code>)."
 )
 
 FILTERS_INTRO = (

@@ -190,6 +190,22 @@ async def safe_edit(
             log.info("Не удалось обновить сообщение: %s", e)
 
 
+async def replace_note(message, note, text: str, markup=None) -> None:
+    """Отчёт вместо «проверяю…»: то сообщение убираем, отчёт присылаем новым.
+
+    Проверка пачки адресов лезет в сеть и занимает секунды — без «проверяю»
+    бот выглядит зависшим, а после отчёта эта строчка в чате уже мусор.
+    Правкой на месте не обойтись: с отчётом возвращается клавиатура меню, а
+    её Telegram в готовое сообщение не подставляет.
+    """
+    if note is not None:
+        try:
+            await note.delete()
+        except Exception as e:
+            log.info("Сообщение проверки не убралось: %s", e)
+    await message.answer(text, reply_markup=markup)
+
+
 def bot_link() -> str:
     return f"@{settings.bot_username}"
 

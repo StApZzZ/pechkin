@@ -4,23 +4,100 @@ MTProto-сессия и права администратора в канале 
 публичные каналы.
 """
 import logging
+import re
 from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 
-from . import RawItem, http_get
+from . import TG_HOSTS, RawItem, http_get
 
 log = logging.getLogger(__name__)
 
 MAX_PAGES = 2  # ~20 постов на страницу
 BODY_LIMIT = 2000
 
+# Имя канала: буква, дальше буквы, цифры и подчёркивания. Телеграм требует от
+# пяти символов, но у старых каналов бывает короче, поэтому нижняя граница
+# мягкая: настоящую проверку делает probe — канала нет, источник не завели.
+USERNAME_RE = re.compile(r"[a-z][a-z0-9_]{2,31}")
 
-def normalize(username: str) -> str:
-    username = username.strip().lower()
-    for prefix in ("https://", "http://", "t.me/", "telegram.me/", "s/", "@"):
-        username = username.removeprefix(prefix)
-    return username.split("/")[0].split("?")[0]
+# Первый сегмент пути t.me, за которым публичного канала не бывает:
+# приглашение в закрытый чат, внутренний id, служебные разделы. Принять их за
+# имя канала нельзя, иначе бот завёл бы источник «joinchat» и ходил в никуда.
+RESERVED = frozenset({
+    "s", "c", "joinchat", "addlist", "addstickers", "addemoji", "addtheme",
+    "proxy", "socks", "share", "iv", "login", "auth", "setlanguage",
+    "confirmphone", "bg", "invoice", "giftcode", "boost", "contact",
+})
+
+
+def _username(name: str) -> str:
+    """Голое имя → username в нижнем регистре либо пустая строка."""
+    name = name.strip().lstrip("@").split("?", 1)[0].split("#", 1)[0].lower()
+    if name in RESERVED or USERNAME_RE.fullmatch(name) is None:
+        return ""
+    return name
+
+
+def _split_link(text: str) -> tuple[str, str]:
+    """Ссылка → (хост, путь). Хост пустой — разобрать адрес не вышло."""
+    if "//" not in text:
+        text = "//" + text  # t.me/<канал> без схемы: чтобы urlsplit увидел хост
+    try:
+        parts = urlsplit(text)
+    except ValueError:  # незакрытая скобка IPv6 и прочий мусор
+        return "", ""
+    return (parts.hostname or "").lower().removeprefix("www."), parts.path
+
+
+def _from_link(text: str) -> str:
+    """Ссылка → username канала. Пустая строка — ссылка ведёт не на канал."""
+    host, path = _split_link(text)
+    if host not in TG_HOSTS:
+        return ""
+    segments = [seg for seg in path.split("/") if seg]
+    if segments and segments[0].lower() == "s":
+        segments = segments[1:]  # t.me/s/<канал> — адрес самого веб-превью
+    return _username(segments[0]) if segments else ""
+
+
+def normalize(raw: str) -> str:
+    """Что угодно про канал → его username.
+
+    Ссылку на канал присылают в любом виде, и это основной способ поделиться
+    каналом: https://t.me/<канал>, t.me/s/<канал>, telegram.me/<канал>/<пост>,
+    tg://resolve?domain=<канал> — не только @упоминание и голое имя.
+
+    Пустая строка значит «это не публичный канал»: приглашение в закрытый чат
+    (t.me/+…, t.me/joinchat/…), t.me/c/<внутренний id>, служебный раздел или
+    вообще не Telegram.
+    """
+    text = (raw or "").strip().strip("<>«»\"'")
+    if not text:
+        return ""
+    if text.lower().startswith("tg:"):
+        try:
+            domain = parse_qs(urlsplit(text).query).get("domain", [""])[0]
+        except ValueError:
+            return ""
+        return _username(domain)
+    if "/" in text or "." in text:
+        return _from_link(text)
+    return _username(text)
+
+
+def is_link(raw: str) -> bool:
+    """Про Telegram ли адрес — даже если публичного канала за ним нет.
+
+    Нужно, чтобы приглашение в закрытый чат не уехало в разбор RSS: оттуда оно
+    вернётся невнятным «это не лента» вместо «канал не публичный», а заодно
+    бот сходит по чужой ссылке за html-страницей приглашения.
+    """
+    text = (raw or "").strip().strip("<>«»\"'")
+    if text.lower().startswith(("tg:", "@")):
+        return True
+    return _split_link(text)[0] in TG_HOSTS
 
 
 def _parse_page(html_text: str, username: str) -> tuple[list[RawItem], int | None]:
@@ -59,6 +136,8 @@ def _parse_page(html_text: str, username: str) -> tuple[list[RawItem], int | Non
 
 async def fetch(username: str, limit: int = 40) -> tuple[str, list[RawItem]]:
     username = normalize(username)
+    if not username:
+        raise RuntimeError("это не адрес публичного Telegram-канала")
     collected: list[RawItem] = []
     before: int | None = None
     title = f"@{username}"

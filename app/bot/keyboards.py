@@ -32,6 +32,7 @@ MENU_TEXTS = {
 
 # Сколько строк влезает в экран, не превращая список в свиток
 PAGE_SOURCES = 8
+PAGE_ADMIN_SOURCES = 10
 PAGE_TAGS = 12
 # Сколько тегов текущей страницы предлагаем скрыть прямо под списком новостей:
 # «сразу исключить» должно быть одним нажатием, а не походом в настройки
@@ -922,12 +923,20 @@ def admin_topic_delete_kb(topic_id: int) -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
-def admin_sources_kb(sources: list[Source]) -> InlineKeyboardMarkup:
+def admin_sources_kb(
+    sources: list[Source], page: int = 0, pages: int = 1
+) -> InlineKeyboardMarkup:
+    """Список источников страницами: их заводят пачкой, и на сотне кнопок
+    Telegram отказался бы рисовать клавиатуру целиком."""
     b = InlineKeyboardBuilder()
     for src in sources:
         mark = "⚠️" if src.last_error else ("✅" if src.enabled else "⏸")
-        b.button(text=f"{mark} {src.title or src.url}"[:60], callback_data=AdmCb(action="src", id=src.id))
+        b.button(
+            text=f"{mark} {src.title or src.url}"[:60],
+            callback_data=AdmCb(action="src", id=src.id, page=page),
+        )
     b.adjust(1)
+    _pager(b, page, pages, lambda p: AdmCb(action="srcs", page=p).pack())
     b.row(
         InlineKeyboardButton(text="➕ Добавить", callback_data=AdmCb(action="snew").pack()),
         InlineKeyboardButton(text="◀️ В админку", callback_data=AdmCb(action="menu").pack()),
@@ -935,24 +944,30 @@ def admin_sources_kb(sources: list[Source]) -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
-def admin_source_kb(src: Source) -> InlineKeyboardMarkup:
+def admin_source_kb(src: Source, page: int = 0) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     b.button(
         text="⏸ Выключить" if src.enabled else "✅ Включить",
-        callback_data=AdmCb(action="stog", id=src.id),
+        callback_data=AdmCb(action="stog", id=src.id, page=page),
     )
-    b.button(text="🗑 Удалить", callback_data=AdmCb(action="sdel", id=src.id))
+    b.button(text="🗑 Удалить", callback_data=AdmCb(action="sdel", id=src.id, page=page))
     b.adjust(2)
     b.row(
-        InlineKeyboardButton(text="◀️ К источникам", callback_data=AdmCb(action="srcs").pack())
+        InlineKeyboardButton(
+            text="◀️ К источникам",
+            callback_data=AdmCb(action="srcs", page=page).pack(),
+        )
     )
     return b.as_markup()
 
 
-def admin_source_delete_kb(src_id: int) -> InlineKeyboardMarkup:
+def admin_source_delete_kb(src_id: int, page: int = 0) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="🗑 Удалить источник", callback_data=AdmCb(action="sdel_yes", id=src_id))
-    b.button(text="◀️ Отмена", callback_data=AdmCb(action="src", id=src_id))
+    b.button(
+        text="🗑 Удалить источник",
+        callback_data=AdmCb(action="sdel_yes", id=src_id, page=page),
+    )
+    b.button(text="◀️ Отмена", callback_data=AdmCb(action="src", id=src_id, page=page))
     b.adjust(1)
     return b.as_markup()
 

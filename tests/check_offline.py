@@ -663,6 +663,49 @@ def settings_bot_username() -> str:
     return settings.bot_username
 
 
+def test_source_refs() -> None:
+    """Разбор адресов источника: ссылка на канал, @имя, лента, пачка."""
+    print("\n🔗 Разбор адресов источника")
+    from app.sources import parse_ref, split_refs
+    from app.sources.telegram import normalize
+
+    check("ссылка на канал даёт имя", normalize("https://t.me/linkmeup_podcast")
+          == "linkmeup_podcast")
+    check("веб-превью канала — тот же канал", normalize("t.me/s/IT_Portal")
+          == "it_portal")
+    check("ссылка на пост — всё равно канал",
+          normalize("https://telegram.me/durov/1234") == "durov")
+    check("@упоминание и голое имя", normalize("@Durov") == "durov"
+          and normalize("durov") == "durov")
+    check("tg://resolve тоже понимается",
+          normalize("tg://resolve?domain=Rublev_YouTube") == "rublev_youtube")
+    check("приглашение в закрытый чат — не канал",
+          normalize("https://t.me/+AbCdEf") == ""
+          and normalize("https://t.me/joinchat/AbCdEf") == "")
+    check("внутренний id t.me/c — не канал", normalize("https://t.me/c/123/4") == "")
+    check("чужая ссылка не притворяется каналом",
+          normalize("https://habr.com/ru/rss/articles/") == "")
+
+    check("ссылка на канал не уезжает в разбор RSS",
+          parse_ref("https://t.me/team_43tech") == ("tg", "team_43tech"))
+    feed = "https://example.com/feed.xml"
+    check("лента остаётся лентой", parse_ref(feed) == ("rss", feed))
+    check("адрес без схемы дополняется",
+          parse_ref("example.com/feed.xml") == ("rss", feed))
+    check("закрытый чат не идёт ни в ленты, ни в каналы",
+          parse_ref("https://t.me/+AbCdEf") is None)
+    check("непохожее на адрес отбрасывается", parse_ref("привет всем") is None)
+
+    refs = split_refs(
+        "https://t.me/linkmeup_podcast\nhttps://t.me/team_43tech\n"
+        "https://t.me/linkmeup_podcast, @durov; (example.com/feed.xml)"
+    )
+    check("пачка разбирается по строкам и запятым, без повторов",
+          refs == ["https://t.me/linkmeup_podcast", "https://t.me/team_43tech",
+                   "@durov", "example.com/feed.xml"], ", ".join(refs))
+    check("пустое сообщение — пустая пачка", split_refs("   ") == [])
+
+
 def test_topic_links() -> None:
     print("\n🧵 Топики форума")
     from app.bot.common import parse_topic_ref
@@ -816,9 +859,49 @@ async def test_handlers() -> None:
 
     out = await feed_update(message_update("/allsources"))
     check("/allsources открывает список источников", any("Источники" in t for t in out))
+    btns = await feed_buttons(message_update("/allsources"))
+    # источники заводятся пачкой, и на сотне кнопок Telegram отказался бы
+    # рисовать клавиатуру целиком — список обязан листаться
+    check("список источников админки листается",
+          any("/" in b and b.replace("/", "").isdigit() for b in btns),
+          ", ".join(btns))
+    check("на странице админки не больше PAGE_ADMIN_SOURCES лент",
+          sum(1 for b in btns if b[:1] in ("✅", "⏸", "⚠")) <= kb.PAGE_ADMIN_SOURCES,
+          ", ".join(btns))
     out = await feed_update(message_update("/addsource"))
     check("/addsource без адреса просит адрес", any("адрес источника" in t for t in out))
     await feed_update(message_update("✖️ Отмена"))
+
+    from app import sources as source_probe
+
+    async def fake_probe(raw, strict=False):
+        if "bad" in raw:
+            return None
+        name = raw.rsplit("/", 1)[-1].lower()
+        return ("tg", name, f"Канал {name}", 10)
+
+    original = source_probe.probe
+    source_probe.probe = fake_probe
+    try:
+        out = await feed_update(message_update(
+            "/addsource https://t.me/One_Chan\nhttps://t.me/two_chan\n"
+            "https://t.me/One_Chan\nhttps://t.me/bad_chan"
+        ))
+    finally:
+        source_probe.probe = original
+    async with db.session() as s:
+        added = [
+            r for r in await repo.sources(s) if r.url in ("one_chan", "two_chan")
+        ]
+    check("пачка каналов заводится одним сообщением", len(added) == 2,
+          ", ".join(f"{r.kind}:{r.url}" for r in added))
+    check("отчёт по пачке считает и негодные адреса",
+          any("Добавлено источников: 2" in t and "Не подошли: 1" in t for t in out),
+          " | ".join(out))
+    async with db.session() as s:
+        for row in added:
+            await repo.delete_source(s, row.id)
+        await s.commit()
     out = await feed_update(message_update("/allsources", uid=999))
     check("посторонний список бота не трогает", any("супер-админам" in t for t in out))
     out = await feed_update(message_update("/sources", uid=999))
@@ -1665,6 +1748,9 @@ async def test_user_sources() -> None:
     async def fake_probe(raw, strict=False):
         if "bad" in raw:
             return None
+        if raw.startswith("@"):
+            name = raw[1:].lower()
+            return ("tg", name, f"Канал {name}", 5)
         return ("rss", "https://newsite.test/feed.xml", "Новый сайт", 7)
 
     source_probe.probe = fake_probe
@@ -1672,12 +1758,12 @@ async def test_user_sources() -> None:
         await feed_update(callback_update("s|add|0|0", uid=user))
         out = await feed_update(message_update("http://127.0.0.1/bad", uid=user))
         check("негодный адрес отклоняется без заявки",
-              any("Не получилось" in t for t in out))
+              any("Не подошли" in t for t in out))
         out = await feed_update(
             message_update("https://newsite.test/feed.xml", uid=user)
         )
         check("заявка уходит админам",
-              any("Заявка отправлена" in t for t in out)
+              any("Заявок отправлено: 1" in t for t in out)
               and any("Заявка на источник" in t for t in out))
     finally:
         source_probe.probe = original
@@ -1686,6 +1772,29 @@ async def test_user_sources() -> None:
         pending = await repo.pending_source_requests(s)
     check("заявка записана", len(pending) == 1 and pending[0].user_id == user)
     req_id = pending[0].id
+
+    # пачка: адресов больше, чем осталось свободных заявок — берём сколько влезло
+    source_probe.probe = fake_probe
+    try:
+        await feed_update(callback_update("s|add|0|0", uid=user))
+        out = await feed_update(
+            message_update("@alpha_news\n@beta_news\n@bad_one\n@gamma_news", uid=user)
+        )
+    finally:
+        source_probe.probe = original
+    async with db.session() as s:
+        mine = await repo.user_source_requests(s, user)
+    check("пачка заводит по заявке на адрес", len(mine) == 3,
+          f"{len(mine)} шт.: " + ", ".join(r.url for r in mine))
+    check("сверх лимита адреса не берутся",
+          any("не взяли" in t for t in out), " | ".join(out))
+    check("каналы из пачки распознаны как tg",
+          {r.kind for r in mine if r.url != "https://newsite.test/feed.xml"} == {"tg"})
+    async with db.session() as s:
+        for req in mine:
+            if req.id != req_id:
+                await s.delete(req)
+        await s.commit()
 
     before = len(alerts)
     await feed_update(callback_update(f"sq:no:{req_id}", uid=999))
@@ -1811,6 +1920,7 @@ async def main() -> int:
     await test_params()
     test_keyboards()
     test_topic_links()
+    test_source_refs()
     await test_article()
     await test_tags()
     await test_language()

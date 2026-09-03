@@ -24,12 +24,11 @@ from ...db import repo
 from ...db.models import FILTER_SOURCE, SCOPE_USER
 from .. import keyboards as kb
 from .. import texts
-from ..common import is_super, notify_admins, safe_edit
+from ..common import is_super, notify_admins, replace_note, safe_edit
 from ..states import SourceFlow
 
 log = logging.getLogger(__name__)
 router = Router(name="sources")
-
 
 async def _view(user_id: int, page: int = 0) -> tuple[str, object]:
     per_page = kb.PAGE_SOURCES
@@ -145,64 +144,113 @@ async def cb_add(cb: CallbackQuery, state: FSMContext) -> None:
 
 @router.message(SourceFlow.url, F.text)
 async def got_url(message: Message, state: FSMContext) -> None:
-    raw = message.text.strip()
+    """Заявка на источник — можно сразу пачкой адресов.
+
+    Пачка упирается в тот же лимит нерассмотренных заявок: сколько осталось
+    свободных, столько адресов из сообщения и берём, про остальные говорим
+    прямо. Иначе человек прислал бы двенадцать каналов, увидел «заявка
+    отправлена» и ждал одиннадцати, которых нет.
+    """
     user_id = message.from_user.id
     if not params.get_bool("user_sources"):
         await state.clear()
         await message.answer("Приём заявок на источники сейчас выключен.")
         return
-    # адрес чужой, поэтому строгая проверка: не локальная сеть и не служебный
-    # адрес облака, — а дальше всё равно модерация
-    probe = await feeds_source.probe(raw, strict=True)
-    if probe is None:
-        await message.answer(
-            "⚠️ Не получилось. Нужна ссылка на публичную RSS/Atom-ленту "
-            "(<code>https://example.com/feed.xml</code>) или @username "
-            "публичного Telegram-канала. Пришлите другой адрес."
-        )
-        return
-    kind, url, title, count = probe
-    await state.clear()
-
+    limit = params.get_int("max_user_source_requests")
     async with db.session() as s:
         await repo.get_or_create_user(s, message.from_user)
-        if await repo.source_by_url(s, url) is not None:
-            await s.commit()
-            await message.answer(
-                "ℹ️ Такой источник уже есть в списке.",
-                reply_markup=kb.main_menu(is_super(user_id)),
-            )
-            text, markup = await _view(user_id)
-            await message.answer(text, reply_markup=markup)
-            return
-        if await repo.source_request_by_url(s, url) is not None:
-            await s.commit()
-            await message.answer(
-                "ℹ️ Этот источник уже кто-то предложил — заявка на рассмотрении.",
-                reply_markup=kb.main_menu(is_super(user_id)),
-            )
-            return
-        req = await repo.create_source_request(s, user_id, kind, url, title)
         await s.commit()
-        req_id = req.id
+        free = limit - len(await repo.user_source_requests(s, user_id))
+    if free <= 0:
+        await state.clear()
+        await message.answer(
+            f"У вас уже {limit} заявок на рассмотрении — дождитесь ответа.",
+            reply_markup=kb.main_menu(is_super(user_id)),
+        )
+        return
 
-    await message.answer(
-        f"{texts.SOURCE_SENT}\n\nАдрес: <code>{html.escape(url)}</code>\n"
-        f"Название: <b>{html.escape(title)}</b> (на пробу получено {count} новостей)",
-        reply_markup=kb.main_menu(is_super(user_id)),
+    refs = feeds_source.split_refs(message.text)
+    if not refs:
+        await message.answer("⚠️ Адресов в сообщении не нашлось. " + texts.SOURCE_HINT)
+        return
+    extra = refs[free:]
+    refs = refs[:free]
+    note = None
+    if len(refs) > 1:
+        note = await message.answer(f"⏳ Проверяю адреса: {len(refs)}…")
+    # адреса чужие, поэтому строгая проверка: не локальная сеть и не служебный
+    # адрес облака, — а дальше всё равно модерация
+    results = await feeds_source.probe_many(refs, strict=True)
+
+    sent: list[str] = []
+    known: list[str] = []
+    bad: list[str] = []
+    notices: list[tuple[int, str, str, str, int]] = []
+    async with db.session() as s:
+        for ref, found in results:
+            if found is None:
+                bad.append(ref)
+                continue
+            kind, url, title, count = found
+            if await repo.source_by_url(s, url) is not None:
+                known.append(f"{title or url} — уже в списке")
+                continue
+            if await repo.source_request_by_url(s, url) is not None:
+                known.append(f"{title or url} — заявка уже на рассмотрении")
+                continue
+            req = await repo.create_source_request(s, user_id, kind, url, title)
+            sent.append(title or url)
+            notices.append((req.id, kind, url, title or url, count))
+        await s.commit()
+
+    lines: list[str] = []
+    if sent:
+        lines.append(f"📨 <b>Заявок отправлено: {len(sent)}</b>")
+        lines += [f"• {html.escape(name)}" for name in sent]
+        lines.append(
+            "Одобрят — источник появится в списке, и его новости начнут приходить."
+        )
+    if known:
+        lines += ["", f"ℹ️ Пропущено: {len(known)}"]
+        lines += [f"• {html.escape(name)}" for name in known]
+    if bad:
+        lines += ["", f"⚠️ Не подошли: {len(bad)}"]
+        lines += [f"• <code>{html.escape(ref)}</code>" for ref in bad]
+    if extra:
+        lines += [
+            "",
+            f"…остальные {len(extra)} не взяли: на рассмотрении можно держать "
+            f"не больше {limit} заявок. Пришлите их, когда эти рассмотрят.",
+        ]
+    if not sent and not known:
+        lines += ["", texts.SOURCE_HINT, "Пришлите другой адрес."]
+    await replace_note(
+        message,
+        note,
+        "\n".join(lines),
+        kb.main_menu(is_super(user_id)) if sent or known else None,
     )
+    if not sent and not known:
+        return
+    await state.clear()
+
     who = (
         f"@{message.from_user.username}"
         if message.from_user.username
         else html.escape(message.from_user.first_name or str(user_id))
     )
-    await notify_admins(
-        message.bot,
-        "📥 <b>Заявка на источник</b>\n\n"
-        f"От: {who} (<code>{user_id}</code>)\n"
-        f"Название: <b>{html.escape(title)}</b>\n"
-        f"Тип: {'Telegram-канал' if kind == 'tg' else 'RSS/Atom'}\n"
-        f"Адрес: <code>{html.escape(url)}</code>\n"
-        f"На пробу получено новостей: {count}",
-        kb.source_request_kb(req_id),
-    )
+    for req_id, kind, url, title, count in notices:
+        await notify_admins(
+            message.bot,
+            "📥 <b>Заявка на источник</b>\n\n"
+            f"От: {who} (<code>{user_id}</code>)\n"
+            f"Название: <b>{html.escape(title)}</b>\n"
+            f"Тип: {'Telegram-канал' if kind == 'tg' else 'RSS/Atom'}\n"
+            f"Адрес: <code>{html.escape(url)}</code>\n"
+            f"На пробу получено новостей: {count}",
+            kb.source_request_kb(req_id),
+        )
+    if not sent:
+        return
+    text, markup = await _view(user_id)
+    await message.answer(text, reply_markup=markup)

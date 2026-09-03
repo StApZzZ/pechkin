@@ -2,6 +2,7 @@
 import asyncio
 import html
 import logging
+import math
 from datetime import datetime, timezone
 
 from aiogram import F, Router
@@ -16,7 +17,7 @@ from ...digest import period_since
 from ...seed import unique_slug
 from .. import keyboards as kb
 from .. import texts
-from ..common import is_super, safe_edit, super_admin_ids
+from ..common import is_super, replace_note, safe_edit, super_admin_ids
 from ..states import AdminFlow
 from .mytopics import PERSONAL_EMOJI, parse_keywords
 
@@ -490,18 +491,28 @@ SOURCES_INTRO = (
 )
 
 
-async def _sources_view():
+async def _sources_view(page: int = 0):
+    per_page = kb.PAGE_ADMIN_SOURCES
     async with db.session() as s:
         rows = await repo.sources(s)
-    return SOURCES_INTRO, kb.admin_sources_kb(rows)
+    pages = max(1, math.ceil(len(rows) / per_page))
+    page = max(0, min(page, pages - 1))
+    chunk = rows[page * per_page : (page + 1) * per_page]
+    broken = sum(1 for r in rows if r.last_error)
+    text = SOURCES_INTRO + f"\n\nВсего лент: {len(rows)}"
+    if broken:
+        text += f" · с ошибкой: {broken}"
+    return text, kb.admin_sources_kb(chunk, page, pages)
 
 
 @router.callback_query(kb.AdmCb.filter(F.action == "srcs"))
-async def cb_sources(cb: CallbackQuery, state: FSMContext) -> None:
+async def cb_sources(
+    cb: CallbackQuery, callback_data: kb.AdmCb, state: FSMContext
+) -> None:
     if not await _guard(cb, cb.from_user.id):
         return
     await state.clear()
-    text, markup = await _sources_view()
+    text, markup = await _sources_view(callback_data.page)
     await safe_edit(cb, text, markup)
     await cb.answer()
 
@@ -528,7 +539,7 @@ async def cb_source(cb: CallbackQuery, callback_data: kb.AdmCb) -> None:
         text += f"\nПредложил: <code>{src.added_by}</code>"
     if src.last_error:
         text += f"\n⚠️ Ошибка: <code>{html.escape(src.last_error)}</code>"
-    await safe_edit(cb, text, kb.admin_source_kb(src))
+    await safe_edit(cb, text, kb.admin_source_kb(src, callback_data.page))
     await cb.answer()
 
 
@@ -543,7 +554,7 @@ async def cb_source_toggle(cb: CallbackQuery, callback_data: kb.AdmCb) -> None:
             return
         src.enabled = not src.enabled
         await s.commit()
-    text, markup = await _sources_view()
+    text, markup = await _sources_view(callback_data.page)
     await safe_edit(cb, text, markup)
     await cb.answer("Сохранено")
 
@@ -560,7 +571,7 @@ async def cb_source_delete(cb: CallbackQuery, callback_data: kb.AdmCb) -> None:
     await safe_edit(
         cb,
         f"Удалить источник <b>{html.escape(src.title or src.url)}</b>?",
-        kb.admin_source_delete_kb(src.id),
+        kb.admin_source_delete_kb(src.id, callback_data.page),
     )
     await cb.answer()
 
@@ -572,7 +583,7 @@ async def cb_source_delete_yes(cb: CallbackQuery, callback_data: kb.AdmCb) -> No
     async with db.session() as s:
         await repo.delete_source(s, callback_data.id)
         await s.commit()
-    text, markup = await _sources_view()
+    text, markup = await _sources_view(callback_data.page)
     await safe_edit(cb, text, markup)
     await cb.answer("Источник удалён")
 
@@ -582,43 +593,73 @@ async def cb_source_new(cb: CallbackQuery, state: FSMContext) -> None:
     if not await _guard(cb, cb.from_user.id):
         return
     await state.set_state(AdminFlow.source_url)
-    await cb.message.answer(
-        "📡 Пришлите адрес источника:\n"
-        "• ссылку на RSS/Atom-ленту — <code>https://example.com/feed.xml</code>\n"
-        "• либо @username публичного Telegram-канала",
-        reply_markup=kb.cancel_kb(),
-    )
+    await cb.message.answer(texts.SOURCE_ASK_ADMIN, reply_markup=kb.cancel_kb())
     await cb.answer()
 
 
-async def add_source(message: Message, raw: str) -> bool:
-    """Проверяет и заводит источник. False — адрес не подошёл, ждём другой."""
-    from ... import sources as source_probe
+async def add_sources(message: Message, raw: str) -> bool:
+    """Проверяет и заводит источники из сообщения. False — ни один не подошёл.
 
-    probe = await source_probe.probe(raw)
-    if probe is None:
-        await message.answer(
-            "⚠️ Источник не отвечает или это не лента новостей.\n"
-            "Проверьте адрес и пришлите ещё раз: ссылка на RSS/Atom "
-            "(<code>https://example.com/feed.xml</code>) или @username "
-            "публичного Telegram-канала."
-        )
+    Адресов в сообщении может быть много: список каналов проще прислать одним
+    сообщением, чем открывать «➕ Добавить» по разу на канал. Ответ поэтому не
+    «добавлено/не добавлено», а отчёт по каждому адресу: пачку присылают
+    как есть, вперемешку с тем, что уже добавлено или не отвечает.
+    """
+    from ... import sources as feeds
+
+    refs = feeds.split_refs(raw)
+    if not refs:
+        await message.answer("⚠️ Адресов в сообщении не нашлось. " + texts.SOURCE_HINT)
         return False
-    kind, url, title, count = probe
+    extra = refs[feeds.MAX_REFS:]
+    refs = refs[: feeds.MAX_REFS]
+    note = None
+    if len(refs) > 1:
+        note = await message.answer(f"⏳ Проверяю адреса: {len(refs)}…")
+    results = await feeds.probe_many(refs)
+
+    added: list[str] = []
+    known: list[str] = []
+    bad: list[str] = []
     async with db.session() as s:
-        if await repo.source_by_url(s, url) is not None:
-            await message.answer(
-                "ℹ️ Такой источник уже добавлен.", reply_markup=kb.main_menu(True)
-            )
-        else:
+        for ref, found in results:
+            if found is None:
+                bad.append(ref)
+                continue
+            kind, url, title, count = found
+            # проверка идёт по нормализованному адресу, поэтому здесь же
+            # отсеиваются и повторы внутри самой пачки
+            if await repo.source_by_url(s, url) is not None:
+                known.append(title or url)
+                continue
             await repo.create_source(s, kind, url, title)
-            await s.commit()
-            await message.answer(
-                f"✅ Источник <b>{html.escape(title)}</b> добавлен "
-                f"(на пробу получено {count} новостей).\n"
-                "Новости из него подтянутся при ближайшем опросе.",
-                reply_markup=kb.main_menu(True),
-            )
+            added.append(f"{title or url} — на пробу {count}")
+        await s.commit()
+
+    lines: list[str] = []
+    if added:
+        lines.append(f"✅ <b>Добавлено источников: {len(added)}</b>")
+        lines += [f"• {html.escape(name)}" for name in added]
+        lines.append("Новости из них подтянутся при ближайшем опросе.")
+    if known:
+        lines += ["", f"ℹ️ Уже были в списке: {len(known)}"]
+        lines += [f"• {html.escape(name)}" for name in known]
+    if bad:
+        lines += ["", f"⚠️ Не подошли: {len(bad)}"]
+        lines += [f"• <code>{html.escape(ref)}</code>" for ref in bad]
+    if extra:
+        lines += [
+            "",
+            f"…остальные {len(extra)} не взяли: за раз бот проверяет не больше "
+            f"{feeds.MAX_REFS} адресов. Пришлите их следующим сообщением.",
+        ]
+    if not added and not known:
+        lines += ["", texts.SOURCE_HINT, "Пришлите другой адрес."]
+    await replace_note(
+        message, note, "\n".join(lines), kb.main_menu(True) if added or known else None
+    )
+    if not added and not known:
+        return False
     text, markup = await _sources_view()
     await message.answer(text, reply_markup=markup)
     return True
@@ -629,7 +670,7 @@ async def got_source_url(message: Message, state: FSMContext) -> None:
     if not await _guard(message, message.from_user.id):
         await state.clear()
         return
-    if await add_source(message, message.text):
+    if await add_sources(message, message.text):
         await state.clear()
 
 
@@ -650,15 +691,10 @@ async def cmd_add_source(
         return
     if not command.args:
         await state.set_state(AdminFlow.source_url)
-        await message.answer(
-            "📡 Пришлите адрес источника:\n"
-            "• ссылку на RSS/Atom — <code>https://example.com/feed.xml</code>\n"
-            "• либо @username публичного Telegram-канала",
-            reply_markup=kb.cancel_kb(),
-        )
+        await message.answer(texts.SOURCE_ASK_ADMIN, reply_markup=kb.cancel_kb())
         return
     await state.clear()
-    await add_source(message, command.args)
+    await add_sources(message, command.args)
 
 
 # --- Справочник тегов ---

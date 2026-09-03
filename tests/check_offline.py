@@ -1054,7 +1054,41 @@ ARTICLE_HTML = """
 """
 
 
-def test_article() -> None:
+# Вёрстка, на которой разбор ломался в проде: обёртка статьи с «sidebar» в
+# классе, сама статья внутри <form>, текст без <p> — голым, с <br>, и врезка
+# про автора рядом с ним.
+TRICKY_HTML = """
+<html><body>
+  <div class="tm-page__main_has-sidebar">
+    <form id="mainform" action="/search">
+      <article class="full">
+        <h2>Что произошло</h2>
+        Первый кусок статьи идёт голым текстом, без обёртки в абзац, потому что
+        так свёрстана половина новостных сайтов и ничего с этим не сделать.<br>
+        Второй кусок, тоже голый, с подробностями события и цифрами, чтобы
+        суммарной длины хватило на настоящую статью, а не на заглушку.<br>
+        <p>А это уже настоящий абзац, единственный на всю страницу.</p>
+        <div id="about-author">Михаил Ларабель — автор сайта с 2004 года.</div>
+      </article>
+      <div class="sidebar">Читайте также: раз, два, три, четыре, пять, шесть</div>
+    </form>
+  </div>
+</body></html>
+"""
+
+
+class FakeStream:
+    """Поток ответа aiohttp: отдаёт тело кусками, как настоящий."""
+
+    def __init__(self, body: bytes, step: int = 1024):
+        self.body, self.step = body, step
+
+    async def iter_chunked(self, size):
+        for i in range(0, len(self.body), self.step):
+            yield self.body[i : i + self.step]
+
+
+async def test_article() -> None:
     print("\n📄 Вычитывание статьи")
     from app.sources import article, safe_url
 
@@ -1067,7 +1101,7 @@ def test_article() -> None:
           "Комментарий читателя" not in text and "Читайте также" not in text)
 
     bare = article.extract("<html><body><div>совсем ничего</div></body></html>")
-    check("пустая страница — пустой результат", bare == "")
+    check("страница без статьи — пустой результат, а не пара слов", bare == "")
     meta = article.extract(
         '<html><head><meta name="description" content="'
         + "Описание страницы. " * 20
@@ -1090,6 +1124,27 @@ def test_article() -> None:
           and not safe_url("http://backend/feed"))
     check("публичный адрес источником быть может",
           safe_url("https://example.com/feed.xml"))
+
+    # ловушки, на которых разбор молча не работал на проде
+    tricky = article.extract(TRICKY_HTML)
+    check("обёртка со словом sidebar в классе не уносит статью",
+          "Первый кусок статьи" in tricky, tricky[:80])
+    check("статья внутри <form> не выкидывается вместе с формой",
+          "Второй кусок" in tricky)
+    check("текст без абзацев тоже собирается",
+          len(tricky) > 300, f"{len(tricky)} символов")
+    check("врезка про автора и «читайте также» выброшены",
+          "Ларабель" not in tricky and "Читайте также" not in tricky, tricky)
+
+    body = ("<html><body><article>" + "<p>Абзац статьи. </p>" * 400
+            + "</article></body></html>").encode("utf-8")
+    got = await article._read_capped(FakeStream(body))
+    check("тело ответа читается целиком, а не первым куском",
+          len(got) == len(body), f"{len(got)} из {len(body)}")
+    big = b"x" * (article.MAX_BYTES + 500_000)
+    cut = await article._read_capped(FakeStream(big, step=200_000))
+    check("но не больше потолка", article.MAX_BYTES <= len(cut) < len(big),
+          f"{len(cut)}")
     # адрес присылает человек: разбор кривой ссылки не должен ронять заявку
     broken = ["http://[::1/", "http://a:b/", "http://[fe80::1]:99999/", "http://", ""]
     check("кривой адрес не роняет проверку",
@@ -1752,7 +1807,7 @@ async def main() -> int:
     await test_params()
     test_keyboards()
     test_topic_links()
-    test_article()
+    await test_article()
     await test_tags()
     await test_language()
     await test_render()

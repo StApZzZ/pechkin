@@ -24,35 +24,71 @@ log = logging.getLogger(__name__)
 # Страница целиком в память не читается: у новостных сайтов бывают мегабайты
 # разметки и рекламных скриптов, а нужен из них десяток абзацев.
 MAX_BYTES = 1_500_000
+CHUNK = 64 * 1024
 TIMEOUT = 20
 # Короче этого текст не считается статьёй: столько выдаёт «страница-заглушка»,
 # согласие на куки или пейволл. Лучше вернуть None и разобрать анонс из ленты,
 # чем скормить ИИ «Подпишитесь, чтобы читать дальше».
 MIN_CHARS = 260
 STORE_LIMIT = 20_000  # сколько символов кладём в базу
+# Насколько кандидат может уступить лучшему, чтобы его всё ещё предпочли за
+# глубину: обёртка и статья внутри неё весят почти одинаково, нужна вторая.
+CLOSE_ENOUGH = 0.9
 
-# Теги, которые к тексту статьи отношения не имеют ни на одном сайте.
-DROP_TAGS = (
-    "script", "style", "noscript", "template", "svg", "canvas", "form",
-    "nav", "header", "footer", "aside", "iframe", "button", "select",
+# Теги, в которых текста статьи не бывает никогда.
+NOISE_TAGS = (
+    "script", "style", "noscript", "template", "svg", "canvas",
+    "iframe", "button", "select",
 )
+# Теги-обвязка: обычно это меню и подвал, но не всегда. OpenNET, например,
+# заворачивает статью в <form>, а иные — в <header>. Сносим их только когда
+# в них лежит меньшинство текста страницы.
+WRAP_TAGS = ("nav", "header", "footer", "aside", "form")
 # Блоки-спутники статьи: комментарии, «читайте также», подписки, баннеры.
 JUNK_RE = re.compile(
     r"comment|sidebar|side-bar|banner|promo|advert|adsbygoogle|related|share|"
     r"social|subscribe|newsletter|cookie|paywall|breadcrumb|pagination|"
-    r"footer|header|menu|nav|widget|popup|modal|teaser|recommend",
+    r"footer|header|menu|nav|widget|popup|modal|teaser|recommend|"
+    r"about-author|author-bio|byline",
     re.IGNORECASE,
 )
+# Доля текста, начиная с которой блок считается не спутником статьи, а ею самой
+MOSTLY = 0.5
 BLOCK_TAGS = ("p", "li", "blockquote", "h2", "h3", "h4", "pre")
 WS_RE = re.compile(r"[ \t ]+")
 
 
-def _drop_noise(soup: BeautifulSoup) -> None:
-    for el in soup.find_all(DROP_TAGS):
+def _drop_tags(soup: BeautifulSoup) -> None:
+    """Сносит скрипты и обвязку — но не то, в чём лежит сама страница."""
+    for el in soup.find_all(NOISE_TAGS):
         el.decompose()
-    for el in soup.find_all(attrs={"class": JUNK_RE}):
+    whole = len(soup.get_text(" ", strip=True)) or 1
+    for el in soup.find_all(WRAP_TAGS):
+        if el.decomposed:
+            continue
+        if len(el.get_text(" ", strip=True)) > whole * MOSTLY:
+            continue  # это не меню, а обёртка статьи
         el.decompose()
-    for el in soup.find_all(attrs={"id": JUNK_RE}):
+
+
+def _drop_junk(node) -> None:
+    """Чистит мусор ВНУТРИ уже выбранного блока.
+
+    Именно внутри, и только мелочь. Классы вроде `tm-page__main_has-sidebar`
+    или `bdaia-header-default` висят на обёртках, в которых лежит сама статья:
+    снос по совпадению подстроки уносил вместе с «мусором» всю страницу, и
+    вычитывание не работало ни на одном крупном источнике.
+    """
+    whole = len(node.get_text(" ", strip=True)) or 1
+    found = list(node.find_all(attrs={"class": JUNK_RE}))
+    found += list(node.find_all(attrs={"id": JUNK_RE}))
+    for el in found:
+        if el.decomposed or el is node:
+            continue
+        # блок, в котором лежит половина текста, — это не «похожее»,
+        # а сама статья: у неё просто неудачное имя класса
+        if len(el.get_text(" ", strip=True)) > whole * MOSTLY:
+            continue
         el.decompose()
 
 
@@ -66,41 +102,59 @@ def _link_density(node) -> float:
 
 
 def _score(node) -> int:
-    """Вес кандидата — суммарная длина его абзацев, со скидкой за ссылки."""
-    paragraphs = node.find_all("p")
-    if not paragraphs:
+    """Вес кандидата — длина его текста со скидкой за ссылки.
+
+    Абзацы и пункты списков считаются целиком, остальной текст — вполовину:
+    у статьи он тоже есть (врезки, подписи, текст прямо в теге), но списком
+    ссылок так не притвориться. Считать только `<p>` нельзя: половина сайтов
+    (тот же Phoronix) абзацы в них не заворачивает, и статья получала ноль.
+    """
+    text = len(node.get_text(" ", strip=True))
+    if not text:
         return 0
-    weight = sum(len(p.get_text(" ", strip=True)) for p in paragraphs)
+    rich = sum(len(el.get_text(" ", strip=True)) for el in node.find_all(("p", "li")))
+    weight = min(rich, text) + max(0, text - rich) // 2
     density = _link_density(node)
     if density > 0.5:
         weight = int(weight * (1 - density))
     return weight
 
 
+def _depth(node) -> int:
+    return sum(1 for _ in node.parents)
+
+
+def _pick(nodes) -> tuple[object | None, int]:
+    """Лучший кандидат: с наибольшим весом, а среди сопоставимых — самый глубокий.
+
+    Предок всегда весит не меньше потомка — он его содержит. Поэтому из
+    близких по весу берём самый узкий блок: он и есть статья без обёрток.
+    """
+    ranked = [(score, node) for node in nodes if (score := _score(node)) > 0]
+    if not ranked:
+        return None, 0
+    top = max(score for score, _ in ranked)
+    close = [node for score, node in ranked if score >= top * CLOSE_ENOUGH]
+    return max(close, key=_depth), top
+
+
 def _best_container(soup: BeautifulSoup):
     """Самый «текстовый» блок страницы.
 
     Сначала пробуем разметку, которую сайт указал сам (article, main,
-    role=main, itemprop=articleBody), и только если её нет или она пуста —
-    перебираем контейнеры по весу абзацев.
+    role=main, itemprop=articleBody), и только если её нет или в ней пусто —
+    перебираем контейнеры подряд.
     """
     marked = []
     marked += soup.find_all("article")
     marked += soup.find_all("main")
     marked += soup.find_all(attrs={"role": "main"})
     marked += soup.find_all(attrs={"itemprop": "articleBody"})
-    best, best_score = None, 0
-    for node in marked:
-        score = _score(node)
-        if score > best_score:
-            best, best_score = node, score
-    if best_score >= MIN_CHARS:
+    best, score = _pick(marked)
+    if best is not None and score >= MIN_CHARS:
         return best
-    for node in soup.find_all(("div", "section", "td", "body")):
-        score = _score(node)
-        if score > best_score:
-            best, best_score = node, score
-    return best
+    fallback, _ = _pick(soup.find_all(("div", "section", "td", "body")))
+    return fallback or best
 
 
 def _collect(node) -> str:
@@ -116,7 +170,11 @@ def _collect(node) -> str:
         text = WS_RE.sub(" ", el.get_text(" ", strip=True)).strip()
         if len(text) >= 2:
             lines.append(text)
-    if not lines:
+    # часть сайтов абзацы тегами не размечает — текст идёт голым, разделённый
+    # <br>. Если по блокам собралось заметно меньше, чем есть в блоке,
+    # берём его текст целиком: лучше лишняя строка, чем половина статьи
+    whole = len(WS_RE.sub(" ", node.get_text(" ", strip=True)))
+    if sum(len(ln) for ln in lines) < whole * 0.6:
         text = WS_RE.sub(" ", node.get_text("\n", strip=True))
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     out: list[str] = []
@@ -144,18 +202,28 @@ def _meta_fallback(soup: BeautifulSoup) -> str:
 
 
 def extract(html_text: str) -> str:
-    """Текст статьи из HTML-страницы. Пустая строка — вынуть не удалось."""
+    """Текст статьи из HTML-страницы. Пустая строка — вынуть не удалось.
+
+    «Не удалось» — это и «нашлась пара слов»: короче MIN_CHARS текст статьёй не
+    считается, и звать его так значит обмануть вызывающего.
+    """
     if not html_text:
         return ""
     soup = BeautifulSoup(html_text, "html.parser")
-    _drop_noise(soup)
+    _drop_tags(soup)
+    # блок выбирается ДО чистки мусорных классов: иначе снести можно обёртку,
+    # в которой статья и лежит
     node = _best_container(soup)
-    text = _collect(node) if node is not None else ""
+    if node is not None:
+        _drop_junk(node)
+        text = _collect(node)
+    else:
+        text = ""
     if len(text) < MIN_CHARS:
         meta = _meta_fallback(soup)
         if len(meta) > len(text):
             text = meta
-    return text[:STORE_LIMIT]
+    return text[:STORE_LIMIT] if len(text) >= MIN_CHARS else ""
 
 
 def is_fetchable(url: str) -> bool:
@@ -174,6 +242,24 @@ def is_fetchable(url: str) -> bool:
     return host not in ("t.me", "telegram.me", "telegram.dog")
 
 
+async def _read_capped(stream) -> bytes:
+    """Тело ответа, но не больше MAX_BYTES.
+
+    Читаем кусками сами, а не `stream.read(MAX_BYTES)`: тот отдаёт не N байт,
+    а то, что уже успело прийти, — обычно первый пакет. Страница приезжала
+    обрезанной на первых десятках килобайт, статьи в ней не оставалось, и
+    вычитывание молча не работало ни на одном источнике.
+    """
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in stream.iter_chunked(CHUNK):
+        chunks.append(chunk)
+        size += len(chunk)
+        if size >= MAX_BYTES:
+            break
+    return b"".join(chunks)
+
+
 async def download(url: str, timeout: int = TIMEOUT) -> str:
     """HTML страницы. RuntimeError — с понятной причиной для колонки read_error."""
     ct = aiohttp.ClientTimeout(total=timeout)
@@ -185,7 +271,7 @@ async def download(url: str, timeout: int = TIMEOUT) -> str:
                 kind = (r.headers.get("Content-Type") or "").lower()
                 if kind and "html" not in kind and "xml" not in kind:
                     raise RuntimeError(f"не страница ({kind.split(';')[0]})")
-                raw = await r.content.read(MAX_BYTES)
+                raw = await _read_capped(r.content)
                 encoding = r.charset or "utf-8"
     except RuntimeError:
         raise

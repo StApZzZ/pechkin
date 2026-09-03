@@ -9,7 +9,7 @@ import asyncio
 import os
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,7 +42,7 @@ from app import ai, classify, db, params, seed  # noqa: E402
 from app.bot import keyboards as kb  # noqa: E402
 from app.bot.handlers import setup as setup_handlers  # noqa: E402
 from app.db import repo  # noqa: E402
-from app.db.models import Feed, Source, Topic  # noqa: E402
+from app.db.models import Feed, Source, Tag, Topic  # noqa: E402
 from app.timeutil import add_time, compute_next_run, humanize_days, remove_time  # noqa: E402
 
 SUPER = 514678162
@@ -54,6 +54,8 @@ sent: list[tuple[str, int, str]] = []
 deleted: list[tuple[int, int]] = []
 threads: list[int | None] = []
 alerts: list[str] = []
+# подписи кнопок каждого отправленного сообщения — индексы совпадают с sent
+buttons: list[list[str]] = []
 
 
 def check(name: str, condition: bool, detail: str = "") -> None:
@@ -101,6 +103,12 @@ class FakeSession(BaseSession):
             )
         if name in ("SendMessage", "EditMessageText"):
             threads.append(payload.get("message_thread_id"))
+            markup = payload.get("reply_markup") or {}
+            buttons.append([
+                b.get("text", "")
+                for row in markup.get("inline_keyboard") or []
+                for b in row
+            ])
             sent.append((name, payload.get("chat_id"), payload.get("text", "")))
             return Message.model_construct(
                 message_id=len(sent),
@@ -156,6 +164,43 @@ def callback_update(data, uid=SUPER):
             ),
         ),
     )
+
+
+# Роутеры цепляются к диспетчеру ровно один раз, поэтому бот и диспетчер в
+# проверке общие: второй Dispatcher уронил бы «Router is already attached».
+_bot: Bot | None = None
+_dp: Dispatcher | None = None
+_session = FakeSession()
+
+
+def bot_and_dp() -> tuple[Bot, Dispatcher, FakeSession]:
+    global _bot, _dp
+    if _dp is None:
+        _bot = Bot(
+            os.environ["BOT_TOKEN"],
+            session=_session,
+            default=DefaultBotProperties(
+                parse_mode=ParseMode.HTML, link_preview_is_disabled=True
+            ),
+        )
+        _dp = Dispatcher(storage=MemoryStorage())
+        setup_handlers(_dp)
+    return _bot, _dp, _session
+
+
+async def feed_update(update) -> list[str]:
+    """Прогоняет апдейт через бота и отдаёт всё, что он на это написал."""
+    bot, dp, _ = bot_and_dp()
+    before = len(sent)
+    await dp.feed_update(bot, update)
+    return [text for _, _, text in sent[before:]]
+
+
+async def feed_buttons(update) -> list[str]:
+    """Подписи кнопок, которые бот показал в ответ на апдейт."""
+    before = len(sent)
+    await feed_update(update)
+    return [text for row in buttons[before:] for text in row]
 
 
 def test_schedule() -> None:
@@ -247,27 +292,53 @@ def test_keyboards() -> None:
     topics = [Topic(id=1, slug="linux", title="Линукс", emoji="🐧", keywords=[], owner_id=0),
               Topic(id=2, slug="ai", title="AI", emoji="🤖", keywords=[], owner_id=5)]
     source = Source(id=1, kind="rss", url="https://example.com/rss", title="X", enabled=True)
+    dm = Feed(id=2, chat_id=7, chat_title="Личная сводка", kind="dm", owner_id=7,
+              times="09:00", days="0,1,2,3,4,5,6", enabled=True)
+    # длинный slug — проверка, что в callback_data едет id, а не название
+    tag_list = [
+        Tag(id=1, slug="kubernetes", title="Kubernetes", kind="tech", uses=12),
+        Tag(id=2, slug="infrastructure-as-code" * 2, title="Infrastructure as Code" * 2,
+            kind="method", uses=3),
+    ]
+    ctx = kb.FltCb(action="open", topic_id=99, page=3, mode="top", view="topic")
     markups = [
         kb.main_menu(True), kb.place_picker(), kb.cancel_kb(),
-        kb.news_topics_kb(topics, {1: 5, 2: 0}), kb.news_page_kb(1, 0, 3, "top"),
+        kb.news_topics_kb(topics, {1: 5, 2: 0}, 2),
+        kb.news_page_kb(1, 0, 3, "top", quick=tag_list),
+        kb.hide_kb(tag_list, [source], {1}, set(), ctx),
+        kb.my_filters_kb(tag_list, [source]),
+        kb.tags_browse_kb(tag_list, 0, 2, {1}), kb.tag_news_kb(1, 0, 2, True),
+        kb.sources_kb([source], {1}, 0, 2, True, 1), kb.source_request_kb(1),
+        kb.back_to_sources_kb(),
         kb.my_topics_kb(topics[1:], True), kb.confirm_topic_delete_kb(2), kb.request_kb(1),
-        kb.feeds_list_kb([feed]), kb.feed_card_kb(feed), kb.feed_topics_kb(1, topics, {1}),
+        kb.feeds_list_kb([feed]), kb.feed_card_kb(feed), kb.feed_card_kb(dm),
+        kb.feed_topics_kb(1, topics, {1}),
         kb.feed_times_kb(feed), kb.feed_days_kb(feed), kb.feed_period_kb(feed),
         kb.feed_items_kb(feed), kb.feed_language_kb(feed), kb.feed_thread_kb(feed),
-        kb.feed_delete_kb(1),
+        kb.feed_delete_kb(1), kb.feed_filters_kb(feed, 2, 1),
+        kb.feed_tags_kb(1, tag_list, {1}, {2}, 0, 2),
+        kb.feed_sources_kb(1, [source], {1}, 0, 2),
         kb.admin_menu_kb(2, True),
         kb.admin_back_kb(), kb.admin_topics_kb(topics), kb.admin_topic_kb(topics[0]),
         kb.admin_topic_delete_kb(1), kb.admin_sources_kb([source]), kb.admin_source_kb(source),
         kb.admin_source_delete_kb(1), kb.admin_params_kb(), kb.param_kb("digest_period_hours"),
         kb.param_kb("ai_enabled"), kb.admin_feeds_kb([feed]),
+        kb.admin_tags_kb(tag_list, 0, 2), kb.admin_tag_kb(tag_list[0], 0),
     ]
     payloads = [
         button.callback_data or ""
         for markup in markups if hasattr(markup, "inline_keyboard")
         for row in markup.inline_keyboard for button in row
     ]
-    check(f"собрано клавиатур: {len(markups)}", len(markups) == 30)
-    check("callback_data влезает в 64 байта", max(len(p.encode()) for p in payloads) <= 64)
+    widest = max(payloads, key=lambda p: len(p.encode()))
+    check(f"собрано клавиатур: {len(markups)}", len(markups) == 43)
+    check("callback_data влезает в 64 байта",
+          len(widest.encode()) <= 64, f"самый длинный: {widest}")
+    buttons = [
+        len(markup.inline_keyboard) and sum(len(r) for r in markup.inline_keyboard)
+        for markup in markups if hasattr(markup, "inline_keyboard")
+    ]
+    check("кнопок на клавиатуре не больше сотни", max(buttons) <= 100, f"{max(buttons)}")
 
 
 async def test_language() -> None:
@@ -433,6 +504,22 @@ async def test_render() -> None:
     check("шапка и подпись экранируются",
           "&lt;тем&gt;" in danger[0] and "&lt;b&gt;" in danger[0])
 
+    # теги в выпуске: строка под новостью добавляет разметку, и её надо
+    # учитывать в бюджете страницы, а имя тега приходит от ИИ — значит, чужое
+    marks = {item.id: [Tag(id=1, slug="k8s", title="Kubernetes", kind="tech"),
+                       Tag(id=2, slug="x", title="<b>жирный</b>", kind="tech")]
+             for item in block.items}
+    tagged = digest.render_block(block, True, tags=marks)
+    check("теги показываются строкой под новостью", "Kubernetes" in tagged)
+    check("имя тега экранируется", "&lt;b&gt;" in tagged and "<b>жирный" not in tagged)
+    with_tags = digest.render([block] * 40, "Топ тем", "", 24, collapse=True, tags=marks)
+    check("с тегами страницы всё равно влезают в лимит",
+          max(visible_len(p) for p in with_tags) < 4096,
+          f"максимум {max(visible_len(p) for p in with_tags)}")
+    check("с тегами разметки на странице меньше сотни сущностей",
+          max(digest._entities(p) for p in with_tags) < 100,
+          f"максимум {max(digest._entities(p) for p in with_tags)}")
+
     await params.set_value("ai_enabled", False)
     day, blank = await classify.overview(["Девопс"], [["новость"]], "русский")
     check("ИИ выключен — выпуск идёт без обзорных фраз", day == "" and blank == [""])
@@ -494,15 +581,23 @@ async def test_overview_ai() -> None:
         day, phrases = await classify.overview(["Линукс"], [["а"]], "русский")
         check("отказ ИИ — выпуск без фраз, но не поломка",
               day == "" and phrases == [""])
-        # флаги обзоров: выключены оба — к ИИ не ходим вовсе
+        # обзорные фразы берутся готовыми из таблицы саммари: публикация к ИИ
+        # за ними больше не ходит, сколько бы площадок ни выпускалось
         from app import digest as _d
-        from app.db.models import Feed as _Feed, NewsItem as _Item, Topic as _Topic
+        from app.db.models import DAY_SUMMARY
+        from app.db.models import Feed as _Feed, NewsItem as _Item
 
         ai.complete_json = fake_chain
-        answer = {"day": "День", "items": [{"i": 0, "text": "Раздел"}]}
+        async with db.session() as s:
+            pool = await repo.global_topics(s)
+            for t in pool:
+                await repo.drop_summaries(s, t.id)
+            await repo.save_summary(s, pool[0].id, "русский", "Раздел про линукс", 3, 24)
+            await repo.save_summary(s, DAY_SUMMARY, "русский", "День спокойный", 1, 24)
+            await s.commit()
         feed = _Feed(id=1, chat_id=-100, kind="chat", owner_id=1, times="09:00",
                      days="0,1,2,3,4,5,6", enabled=True)
-        block = _d.Block(topic=_Topic(id=5, slug="l", title="Линукс", emoji="🐧"),
+        block = _d.Block(topic=pool[0],
                          items=[_Item(id=1, title="Т", url="https://e.com",
                                       source_title="Хабр", summary="суть")],
                          total=1)
@@ -517,9 +612,31 @@ async def test_overview_ai() -> None:
         await params.reset("digest_show_day_overview")
         await params.reset("digest_show_overview")
         check("флаги обзоров управляют выпуском по отдельности",
-              table == [(True, True, True, True, 1), (True, False, True, False, 1),
-                        (False, True, False, True, 1), (False, False, False, False, 0)],
+              table == [(True, True, True, True, 0), (True, False, True, False, 0),
+                        (False, True, False, True, 0), (False, False, False, False, 0)],
               str(table))
+        check("за обзорами публикация в ИИ не ходит",
+              all(row[4] == 0 for row in table))
+
+        # площадка показывает не все общие темы — фразы дня не будет: она про
+        # весь поток новостей, а тут показан только его кусок
+        async with db.session() as s:
+            await repo.save_summary(s, pool[1].id, "русский", "Раздел про девопс", 2, 24)
+            await s.commit()
+        await params.set_value("digest_show_day_overview", True)
+        narrow_day, narrow_topics = await _d._overviews(feed, [block])
+        await params.reset("digest_show_day_overview")
+        check("узкой площадке фразу дня не показываем",
+              narrow_day == "" and bool(narrow_topics))
+
+        # саммари в базе нет — выпуск идёт без фраз и всё равно не зовёт ИИ
+        async with db.session() as s:
+            await repo.drop_summaries(s)
+            await s.commit()
+        calls.clear()
+        no_day, no_topics = await _d._overviews(feed, [block])
+        check("саммари нет — выпуск без фраз и без запроса к ИИ",
+              no_day == "" and no_topics == {} and not calls)
     finally:
         ai.complete_json, ai.any_available = original_complete, original_available
         await params.reset("ai_enabled")
@@ -564,23 +681,11 @@ def test_topic_links() -> None:
 
 async def test_handlers() -> None:
     print("\n🤖 Сценарии в боте")
-    session = FakeSession()
-    bot = Bot(
-        os.environ["BOT_TOKEN"],
-        session=session,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
-    )
-    dp = Dispatcher(storage=MemoryStorage())
-    setup_handlers(dp)
+    bot, dp, session = bot_and_dp()
     check(
         "обрабатываются нужные типы апдейтов",
         set(dp.resolve_used_update_types()) == {"message", "callback_query", "my_chat_member"},
     )
-
-    async def feed_update(update) -> list[str]:
-        before = len(sent)
-        await dp.feed_update(bot, update)
-        return [text for _, _, text in sent[before:]]
 
     out = await feed_update(message_update("/start"))
     check("/start отвечает приветствием", any("Печкин" in t for t in out))
@@ -709,13 +814,16 @@ async def test_handlers() -> None:
     check("супер-админы перечислены из .env",
           any("SUPER_ADMIN_IDS" in text and str(SUPER) in text for text in out))
 
-    out = await feed_update(message_update("/sources"))
-    check("/sources открывает список источников", any("Источники" in t for t in out))
+    out = await feed_update(message_update("/allsources"))
+    check("/allsources открывает список источников", any("Источники" in t for t in out))
     out = await feed_update(message_update("/addsource"))
     check("/addsource без адреса просит адрес", any("адрес источника" in t for t in out))
     await feed_update(message_update("✖️ Отмена"))
+    out = await feed_update(message_update("/allsources", uid=999))
+    check("посторонний список бота не трогает", any("супер-админам" in t for t in out))
     out = await feed_update(message_update("/sources", uid=999))
-    check("посторонний источники не трогает", any("супер-админам" in t for t in out))
+    check("а свой список источников открыт всем",
+          any("Выключенный источник" in t for t in out))
 
     out = await feed_update(message_update("ℹ️ Помощь"))
     check("в справке админа есть /addsource", any("/addsource" in t for t in out))
@@ -774,7 +882,6 @@ async def test_handlers() -> None:
           any(chat == OTHER_ADMIN and "подключил" in text for _, chat, text in replies))
     session.chat_admins.discard(OTHER_ADMIN)
     await test_publish_to_topic(bot, session)
-    await bot.session.close()
 
 
 async def test_publish_to_topic(bot, session) -> None:
@@ -927,6 +1034,701 @@ async def test_new_global_topic() -> None:
         await s.commit()
 
 
+ARTICLE_HTML = """
+<html><head><meta property="og:description" content="Коротко из шапки"></head>
+<body>
+  <nav><a href="/">Главная</a><a href="/news">Новости</a></nav>
+  <div class="sidebar"><p>Читайте также: одна ссылка, вторая ссылка, третья</p></div>
+  <article>
+    <h2>Что произошло</h2>
+    <p>Первый абзац статьи, в котором достаточно текста, чтобы он прошёл порог
+       длины и попал в результат разбора страницы, а не был принят за остаток
+       навигации или за согласие на использование файлов cookie.</p>
+    <p>Второй абзац с деталями события и <a href="#">ссылкой</a> внутри текста,
+       тоже достаточно длинный, чтобы вместе с первым дать нормальную статью.</p>
+    <ul><li>первый пункт</li><li>второй пункт</li></ul>
+  </article>
+  <div id="comments"><p>Комментарий читателя, длинный и подробный, но не статья</p></div>
+  <footer><p>Копирайт</p></footer>
+</body></html>
+"""
+
+
+def test_article() -> None:
+    print("\n📄 Вычитывание статьи")
+    from app.sources import article, safe_url
+
+    text = article.extract(ARTICLE_HTML)
+    check("текст статьи вынут", "Первый абзац статьи" in text)
+    check("подзаголовок сохранён", "Что произошло" in text)
+    check("пункты списка на месте", "первый пункт" in text and "второй пункт" in text)
+    check("меню и подвал выброшены", "Главная" not in text and "Копирайт" not in text)
+    check("комментарии и «читайте также» выброшены",
+          "Комментарий читателя" not in text and "Читайте также" not in text)
+
+    bare = article.extract("<html><body><div>совсем ничего</div></body></html>")
+    check("пустая страница — пустой результат", bare == "")
+    meta = article.extract(
+        '<html><head><meta name="description" content="'
+        + "Описание страницы. " * 20
+        + '"></head><body><div>ничего</div></body></html>'
+    )
+    check("без абзацев берём описание из meta", meta.startswith("Описание страницы"))
+
+    check("telegram по ссылке не качаем",
+          not article.is_fetchable("https://t.me/durov/1"))
+    check("ftp и данные не качаем",
+          not article.is_fetchable("ftp://example.com/a")
+          and not article.is_fetchable("data:text/html,x"))
+    check("обычная ссылка качается", article.is_fetchable("https://example.com/a"))
+
+    check("локальная сеть источником быть не может",
+          not safe_url("http://127.0.0.1/feed.xml")
+          and not safe_url("http://192.168.0.1/rss")
+          and not safe_url("http://169.254.169.254/latest/meta-data/")
+          and not safe_url("http://localhost:8080/rss")
+          and not safe_url("http://backend/feed"))
+    check("публичный адрес источником быть может",
+          safe_url("https://example.com/feed.xml"))
+    # адрес присылает человек: разбор кривой ссылки не должен ронять заявку
+    broken = ["http://[::1/", "http://a:b/", "http://[fe80::1]:99999/", "http://", ""]
+    check("кривой адрес не роняет проверку",
+          not any(safe_url(u) for u in broken)
+          and all(article.is_fetchable(u) in (True, False) for u in broken))
+
+
+async def test_tags() -> None:
+    print("\n🏷 Теги")
+    from app import tags as tagging
+
+    check("синонимы сходятся в один тег",
+          tagging.normalize("K8s") == tagging.normalize("Kubernetes") == "kubernetes")
+    check("мусорные теги отбрасываются",
+          tagging.normalize("технологии") is None and tagging.normalize("42") is None)
+    check("названия со знаками выживают",
+          [tagging.normalize(x) for x in (".NET", "C++", "node.js", "CI/CD")]
+          == ["dotnet", "c++", "nodejs", "ci/cd"])
+    parsed = tagging.parse(
+        [{"name": "K8S", "kind": "technology"}, {"name": "k8s"}, "GitOps",
+         {"name": "SRE", "kind": "роль"}, "новости"],
+        5,
+    )
+    check("ответ ИИ разбирается без повторов и мусора",
+          parsed == [("kubernetes", "Kubernetes", "tech"),
+                     ("gitops", "GitOps", "tech"),
+                     ("sre", "SRE", "role")], str(parsed))
+    check("лимит тегов соблюдается", len(tagging.parse(["a1", "b2", "c3", "d4"], 2)) == 2)
+
+    async with db.session() as s:
+        item = await repo.add_item(s, _news_item("Про кубер", "kube-1"))
+        linked = await repo.set_item_tags(s, item.id, parsed)
+        again = await repo.ensure_tag(s, "kubernetes", "Kubernetes", "tech")
+        await s.commit()
+        item_id = item.id
+        tag_ids = [t.id for t in linked]
+    check("теги записались", len(linked) == 3)
+    check("повторный тег не плодит строк", again.id == tag_ids[0])
+
+    async with db.session() as s:
+        target = await repo.ensure_tag(s, "k8s-tools", "K8s tools", "tool")
+        await s.flush()
+        # у пользователя стоит фильтр на склеиваемый тег
+        await repo.toggle_filter(s, "user", 4242, "tag", target.id)
+        moved = await repo.merge_tags(s, target.id, tag_ids[0])
+        alias = await repo.get_tag(s, target.id)
+        moved_filter = await repo.filter_ids(s, "user", 4242, "tag")
+        await s.commit()
+    check("склейка оставляет синоним, а не дыру",
+          alias is not None and alias.alias_of == tag_ids[0] and alias.hidden)
+    check("фильтр пользователя переехал на новый тег",
+          moved_filter == {tag_ids[0]}, str(moved_filter))
+    check("склейка не потеряла связей", moved >= 0)
+
+    async with db.session() as s:
+        found = await repo.tags_for_items(s, [item_id])
+        await repo.clear_filters(s, "user", 4242)
+        await s.commit()
+    check("теги достаются пачкой одним запросом", len(found.get(item_id, [])) == 3)
+    await _drop_news([item_id])
+
+
+async def _drop_news(ids) -> None:
+    """Убирает тестовые новости вместе со связями.
+
+    На SQLite внешние ключи выключены, каскада Postgres здесь нет: без ручной
+    уборки следующая новость займёт освободившийся id и наткнётся на чужие
+    строки в news_topics и news_tags.
+    """
+    from sqlalchemy import delete as sa_delete
+
+    from app.db.models import NewsItem, NewsTag, NewsTopic
+
+    ids = list(ids)
+    if not ids:
+        return
+    async with db.session() as s:
+        await s.execute(sa_delete(NewsTopic).where(NewsTopic.news_id.in_(ids)))
+        await s.execute(sa_delete(NewsTag).where(NewsTag.news_id.in_(ids)))
+        await s.execute(sa_delete(NewsItem).where(NewsItem.id.in_(ids)))
+        await repo.refresh_tag_uses(s)
+        await repo.purge_unused_tags(s)
+        await s.commit()
+
+
+def _news_item(title: str, key: str, source_id: int | None = None, **kwargs):
+    from app.db.models import NewsItem
+
+    return NewsItem(
+        source_id=source_id,
+        source_title=kwargs.pop("source_title", "Тест"),
+        url=f"https://example.com/{key}",
+        url_hash=f"h-{key}",
+        title_hash=f"t-{key}",
+        title=title,
+        published_at=datetime.now(timezone.utc),
+        **kwargs,
+    )
+
+
+async def test_filters() -> None:
+    """Скрытое пользователем не показывается ни в ленте, ни в его сводке."""
+    print("\n🎛 Фильтры ленты")
+    from app import digest
+
+    async with db.session() as s:
+        good = await repo.create_source(s, "rss", "https://good.test/rss", "Хороший")
+        noisy = await repo.create_source(s, "rss", "https://noisy.test/rss", "Шумный")
+        topic = await repo.create_topic(s, slug="flt", title="Фильтры",
+                                        keywords=["фильтр"], emoji="🎛")
+        await s.flush()
+        rows = [
+            await repo.add_item(s, _news_item("Про go", "f1", good.id, importance=5)),
+            await repo.add_item(s, _news_item("Про rust", "f2", good.id, importance=4)),
+            await repo.add_item(s, _news_item("Реклама", "f3", noisy.id, importance=3)),
+        ]
+        for row in rows:
+            await repo.set_item_topics(s, row.id, [topic.id])
+        await repo.set_item_tags(s, rows[0].id, [("go", "Go", "tech")])
+        await repo.set_item_tags(s, rows[1].id, [("rust", "Rust", "tech")])
+        await s.commit()
+        topic_id, good_id, noisy_id = topic.id, good.id, noisy.id
+        news_ids = [r.id for r in rows]
+        go_tag = (await repo.tag_by_slug(s, "go")).id
+
+    since = digest.period_since(24)
+    async with db.session() as s:
+        base = await repo.count_for_topic(s, topic_id, since)
+        await repo.toggle_filter(s, "user", 4243, "source", noisy_id)
+        await s.commit()
+        flt = await repo.user_filters(s, 4243)
+        muted = await repo.count_for_topic(s, topic_id, since, flt=flt)
+        items = await repo.items_for_topic(s, topic_id, since, limit=10, flt=flt)
+    check("до фильтров видно всё", base == 3, str(base))
+    check("выключенный источник вычитается", muted == 2 and len(items) == 2)
+    check("счётчик и список согласованы", muted == len(items))
+
+    async with db.session() as s:
+        await repo.toggle_filter(s, "user", 4243, "tag", go_tag)
+        await s.commit()
+        flt = await repo.user_filters(s, 4243)
+        left = await repo.items_for_topic(s, topic_id, since, limit=10, flt=flt)
+    check("скрытый тег вычитается", [i.url for i in left] == ["https://example.com/f2"],
+          str([i.url for i in left]))
+
+    async with db.session() as s:
+        await repo.clear_filters(s, "user", 4243, "tag")
+        await repo.toggle_filter(s, "user", 4243, "tag", go_tag, "include")
+        await s.commit()
+        flt = await repo.user_filters(s, 4243)
+        only = await repo.items_for_topic(s, topic_id, since, limit=10, flt=flt)
+    check("режим «только этот тег» оставляет одну новость",
+          [i.url for i in only] == ["https://example.com/f1"], str([i.url for i in only]))
+
+    # личная сводка живёт фильтрами владельца — теми же, что и лента в личке
+    async with db.session() as s:
+        dm = await repo.create_feed(s, chat_id=4243, owner_id=4243, kind="dm",
+                                    chat_title="Личная сводка", topic_ids=[topic_id])
+        await s.commit()
+        dm_id = dm.id
+        dm_flt = await repo.feed_filters(s, dm)
+    check("личная сводка берёт фильтры владельца", dm_flt.only_tags == frozenset({go_tag}))
+
+    async with db.session() as s:
+        row = await repo.get_feed(s, dm_id)
+        pages, used = await digest.build_for_feed(row, skip_sent=False)
+    check("выпуск собран по фильтру", len(used) == 1 and news_ids[0] in used)
+
+    # у чата фильтры свои: набор владельца на него не распространяется
+    async with db.session() as s:
+        chat = await repo.create_feed(s, chat_id=-100999001, owner_id=4243, kind="chat",
+                                      chat_title="Чат", topic_ids=[topic_id])
+        await s.commit()
+        chat_id = chat.id
+        chat_flt = await repo.feed_filters(s, chat)
+    check("у чата фильтры свои, а не владельца", not chat_flt)
+
+    async with db.session() as s:
+        await repo.toggle_filter(s, "feed", chat_id, "source", noisy_id)
+        await s.commit()
+        row = await repo.get_feed(s, chat_id)
+        pages, used = await digest.build_for_feed(row, skip_sent=False)
+    check("фильтр площадки применяется к её выпуску", len(used) == 2, str(len(used)))
+
+    async with db.session() as s:
+        await repo.delete_feed(s, chat_id)
+        await s.commit()
+        left_over = await repo.filters(s, "feed", chat_id)
+    check("удаление площадки уносит её фильтры", left_over == [])
+
+    async with db.session() as s:
+        from sqlalchemy import delete as sa_delete
+
+        from app.db.models import FeedTopic
+
+        await repo.clear_filters(s, "user", 4243)
+        # на SQLite внешние ключи выключены: связи площадки с темами надо снять
+        # руками, иначе следующая площадка займёт освободившийся id и получит
+        # чужой набор тем
+        await s.execute(
+            sa_delete(FeedTopic).where(FeedTopic.feed_id.in_([dm_id, chat_id]))
+        )
+        await repo.delete_feed(s, dm_id)
+        await repo.delete_topic(s, topic_id)
+        await repo.delete_source(s, good_id)
+        await repo.delete_source(s, noisy_id)
+        await s.commit()
+    await _drop_news(news_ids)
+
+
+async def test_pipeline() -> None:
+    """Порядок прохода: сперва вычитать статью, потом разбирать."""
+    print("\n🔁 Конвейер")
+    from app import ingest
+    from app.db.models import READ_NEW, READ_OK, READ_SKIP, NewsItem
+
+    from app.sources import article
+
+    async with db.session() as s:
+        fresh = await repo.add_item(s, _news_item("Свежая", "p1"))
+        post = await repo.add_item(
+            s, _news_item("Пост канала", "p2")
+        )
+        post.url = "https://t.me/somechannel/42"
+        post.body = "Текст поста целиком"
+        await s.commit()
+        ids = [fresh.id, post.id]
+        waiting = await repo.unclassified_items(s, 10)
+    check("невычитанное к разбору не берут",
+          all(i.id not in ids for i in waiting), f"взято {len(waiting)}")
+
+    # сети в офлайн-проверке нет: подменяем только скачивание, разбор настоящий
+    visited: list[str] = []
+    original_download = article.download
+
+    async def fake_download(url, timeout=article.TIMEOUT):
+        visited.append(url)
+        return ARTICLE_HTML
+
+    article.download = fake_download
+    try:
+        ok, fail = await ingest.read_pending()
+    finally:
+        article.download = original_download
+    async with db.session() as s:
+        rows = [await s.get(NewsItem, i) for i in ids]
+        ready = {i.id for i in await repo.unclassified_items(s, 10)}
+    check("телеграм-пост по ссылке не качается",
+          rows[1].read_state == READ_SKIP
+          and all("t.me" not in url for url in visited), str(visited))
+    check("статья вычитана и легла в базу",
+          ok == 1 and fail == 0 and "Первый абзац статьи" in rows[0].article)
+    check("разбирать будут статью, а не анонс из ленты",
+          rows[0].full_text.startswith("Что произошло"))
+    check("после вычитывания новости уходят в разбор", set(ids) <= ready)
+
+    await params.set_value("article_fetch", False)
+    async with db.session() as s:
+        skipped = await repo.add_item(s, _news_item("Без вычитывания", "p3"))
+        await s.commit()
+        skipped_id = skipped.id
+    await ingest.read_pending()
+    async with db.session() as s:
+        row = await s.get(NewsItem, skipped_id)
+    check("выключенное вычитывание не подвешивает разбор", row.read_state == READ_SKIP)
+    await params.reset("article_fetch")
+
+    class Big:
+        def __init__(self, n, size):
+            self.id, self.article, self.body = n, "x" * size, ""
+
+    batch = ingest._fit_batch([Big(1, 5000), Big(2, 5000), Big(3, 5000)], 15, 12000)
+    check("пачка режется по объёму текста", [b.id for b in batch] == [1, 2],
+          str([b.id for b in batch]))
+    by_count = ingest._fit_batch([Big(n, 10) for n in range(5)], 3, 12000)
+    check("пачка режется и по числу новостей", len(by_count) == 3)
+    huge = ingest._fit_batch([Big(1, 999999), Big(2, 10)], 15, 12000)
+    check("одна огромная статья очередь не затыкает", [b.id for b in huge] == [1])
+
+    count = await ingest.reread_recent(days=1)
+    async with db.session() as s:
+        done, missed = await s.get(NewsItem, ids[0]), await s.get(NewsItem, skipped_id)
+    check("перечитывание возвращает в очередь то, что не прочли",
+          count >= 1 and missed.read_state == READ_NEW)
+    check("уже вычитанное второй раз не качаем", done.read_state == READ_OK)
+
+    await _drop_news([*ids, skipped_id])
+
+
+async def test_classify_full() -> None:
+    """Разбор пишет свой заголовок и теги, а без ИИ — не ломается."""
+    print("\n✍️ Заголовок и теги от бота")
+    from app import ingest
+    from app.db.models import READ_OK, NewsItem
+
+    async with db.session() as s:
+        pool = await repo.global_topics(s)
+        row = await repo.add_item(
+            s,
+            _news_item("Заголовок источника", "c1", read_state=READ_OK,
+                       article="Полный текст статьи про Kubernetes и его релиз."),
+        )
+        await s.commit()
+        news_id, topic_id = row.id, pool[0].id
+
+    async def fake_chain(system, user, schema):
+        return (
+            {"items": [{
+                "i": 0,
+                "title": "Бот написал свой заголовок",
+                "summary": "И свою суть",
+                "topics": [f"t{topic_id}"],
+                "tags": [{"name": "K8s", "kind": "technology"},
+                         {"name": "новости", "kind": "tech"}],
+                "importance": 4,
+            }]},
+            "codex_cli",
+        )
+
+    original_complete, original_available = ai.complete_json, ai.any_available
+    ai.complete_json, ai.any_available = fake_chain, lambda: True
+    await params.set_value("ai_enabled", True)
+    try:
+        check("полный текст попал в промпт",
+              "Полный текст статьи" in classify._build_prompt(
+                  [type("I", (), {"title": "Т", "article": "Полный текст статьи",
+                                  "body": "", "source_title": "Х"})()], pool
+              ))
+        await ingest.classify_pending()
+    finally:
+        ai.complete_json, ai.any_available = original_complete, original_available
+        await params.reset("ai_enabled")
+
+    async with db.session() as s:
+        row = await s.get(NewsItem, news_id)
+        tags = (await repo.tags_for_items(s, [news_id])).get(news_id, [])
+    check("заголовок написал бот", row.headline == "Бот написал свой заголовок")
+    check("заголовок источника сохранён", row.title == "Заголовок источника")
+    check("в списках показывается заголовок бота",
+          row.display_title == "Бот написал свой заголовок")
+    check("теги проставлены и приведены к канону",
+          [t.slug for t in tags] == ["kubernetes"], str([t.slug for t in tags]))
+
+    await _drop_news([news_id])
+
+
+async def test_summaries() -> None:
+    """Саммари считаются после разбора и лежат в базе, а не собираются заново."""
+    print("\n🧠 Саммари тем")
+    from app import summaries
+    from app.db.models import DAY_SUMMARY
+
+    calls: list[str] = []
+
+    async def fake_chain(system, user, schema):
+        calls.append(user)
+        return ({"day": "День про ядро", "items": [{"i": 0, "text": "Раздел про ядро"}]},
+                "codex_cli")
+
+    async with db.session() as s:
+        pool = await repo.global_topics(s)
+        row = await repo.add_item(s, _news_item("Ядро", "s1", importance=5))
+        await repo.set_item_topics(s, row.id, [pool[0].id])
+        await s.commit()
+        news_id, topic_id = row.id, pool[0].id
+
+    original_complete, original_available = ai.complete_json, ai.any_available
+    ai.complete_json, ai.any_available = fake_chain, lambda: True
+    await params.set_value("ai_enabled", True)
+    try:
+        sections = await summaries.rebuild()
+        async with db.session() as s:
+            stored = await repo.summaries(s, "русский")
+        check("саммари посчитаны один раз и легли в базу",
+              sections == 1 and len(calls) == 1
+              and stored[topic_id].text == "Раздел про ядро"
+              and stored[DAY_SUMMARY].text == "День про ядро")
+
+        calls.clear()
+        day, phrases = await summaries.for_topics([topic_id], "русский")
+        check("на своём языке фразы берутся готовыми, без ИИ",
+              len(calls) == 0 and day == "День про ядро"
+              and phrases[topic_id] == "Раздел про ядро")
+
+        async def fake_translate(system, user, schema):
+            calls.append(user)
+            return ({"items": [{"i": i, "text": f"EN{i}"} for i in range(5)]}, "codex_cli")
+
+        ai.complete_json = fake_translate
+        day_en, phrases_en = await summaries.for_topics([topic_id], "английский")
+        first = len(calls)
+        day_again, _ = await summaries.for_topics([topic_id], "английский")
+        check("перевод делается один раз и кэшируется",
+              first == 1 and len(calls) == 1 and day_again == day_en and day_en)
+
+        ai.complete_json = fake_chain
+        calls.clear()
+        check("холостой проход саммари не пересобирает",
+              await summaries.rebuild_if_needed(False) == 0 and not calls)
+    finally:
+        ai.complete_json, ai.any_available = original_complete, original_available
+        await params.reset("ai_enabled")
+
+    # тема замолчала — её фраза не должна пережить следующий проход
+    await _drop_news([news_id])
+    await summaries.rebuild()
+    async with db.session() as s:
+        left = await repo.summaries(s, "русский")
+        await repo.drop_summaries(s)
+        await s.commit()
+    check("замолчавшая тема забирает своё саммари с собой", topic_id not in left)
+
+
+async def test_end_to_end() -> None:
+    """Весь проход разом: лента → статья → свой заголовок и теги → выпуск."""
+    print("\n🚚 Полный проход")
+    from app import digest, ingest, summaries
+    from app.sources import RawItem, article
+
+    now = datetime.now(timezone.utc)
+
+    async def fake_source(src):
+        return "Лента", [
+            RawItem(url="https://e2e.test/a", title="Заголовок ленты",
+                    body="Куцый анонс из ленты", published_at=now)
+        ]
+
+    async def fake_download(url, timeout=article.TIMEOUT):
+        return ARTICLE_HTML
+
+    async def fake_ai(system, user, schema):
+        if user.startswith("Темы:"):
+            topic = int(user.split("- t", 1)[1].split(" ", 1)[0])
+            return ({"items": [{
+                "i": 0,
+                "title": "Свой заголовок по статье",
+                "summary": "И своя суть по статье",
+                "topics": [f"t{topic}"],
+                "tags": [{"name": "Kubernetes", "kind": "technology"}],
+                "importance": 5,
+            }]}, "codex_cli")
+        return ({"day": "День тихий", "items": [{"i": 0, "text": "Про раздел"}]}, "codex_cli")
+
+    original = (ingest._fetch_source, article.download, ai.complete_json, ai.any_available)
+    ingest._fetch_source = fake_source
+    article.download = fake_download
+    ai.complete_json, ai.any_available = fake_ai, lambda: True
+    await params.set_value("ai_enabled", True)
+    try:
+        result = await ingest.run_once()
+    finally:
+        ingest._fetch_source, article.download = original[0], original[1]
+        ai.complete_json, ai.any_available = original[2], original[3]
+        await params.reset("ai_enabled")
+
+    check("проход отчитывается по всем шагам",
+          result["added"] == 1 and result["read"] == 1
+          and result["classified"] >= 1 and result["sections"] >= 1, str(result))
+
+    async with db.session() as s:
+        rows = await repo.latest_items(s, now - timedelta(hours=1), limit=5)
+        item = next((r for r in rows if r.url == "https://e2e.test/a"), None)
+        tags = await repo.tags_for_items(s, [item.id]) if item else {}
+        stored = await repo.summaries(s, "русский")
+    check("новость сохранена с текстом статьи",
+          item is not None and "Первый абзац статьи" in item.article)
+    check("заголовок и суть написал бот, а не лента",
+          item.headline == "Свой заголовок по статье"
+          and item.summary == "И своя суть по статье"
+          and item.title == "Заголовок ленты")
+    check("теги проставлены", [t.slug for t in tags.get(item.id, [])] == ["kubernetes"])
+    check("саммари легли в базу", bool(stored))
+
+    async with db.session() as s:
+        feed = await repo.feed_for_chat(s, 5175655332)
+    pages, used = await digest.build_for_feed(feed, skip_sent=False)
+    text = "\n".join(pages)
+    check("выпуск собрался", bool(pages) and item.id in used)
+    check("в выпуск попала суть от бота", "И своя суть по статье" in text)
+    check("обзорная фраза взята готовой", "Про раздел" in text)
+
+    async with db.session() as s:
+        await repo.drop_summaries(s)
+        await s.commit()
+    await _drop_news([r.id for r in rows])
+    await summaries.rebuild_if_needed(False)
+
+
+async def test_user_sources() -> None:
+    """Пользователь выключает лишние ленты и предлагает свою — админ решает."""
+    print("\n📡 Источники пользователя")
+    from app import sources as source_probe
+    from app.db.models import FILTER_SOURCE, SCOPE_USER
+
+    user = 4244
+    async with db.session() as s:
+        rows = await repo.sources(s, enabled_only=True)
+        src_id = rows[0].id
+
+    out = await feed_update(message_update("📡 Источники", uid=user))
+    check("раздел источников открывается кнопкой",
+          any("Выключенный источник" in t for t in out))
+    await feed_update(callback_update(f"s|tog|{src_id}|0", uid=user))
+    async with db.session() as s:
+        muted = await repo.filter_ids(s, SCOPE_USER, user, FILTER_SOURCE)
+    check("источник выключается одним нажатием", muted == {src_id})
+    await feed_update(callback_update("s|all|0|0", uid=user))
+    async with db.session() as s:
+        muted = await repo.filter_ids(s, SCOPE_USER, user, FILTER_SOURCE)
+    check("«включить все» возвращает ленты", muted == set())
+
+    original = source_probe.probe
+
+    async def fake_probe(raw, strict=False):
+        if "bad" in raw:
+            return None
+        return ("rss", "https://newsite.test/feed.xml", "Новый сайт", 7)
+
+    source_probe.probe = fake_probe
+    try:
+        await feed_update(callback_update("s|add|0|0", uid=user))
+        out = await feed_update(message_update("http://127.0.0.1/bad", uid=user))
+        check("негодный адрес отклоняется без заявки",
+              any("Не получилось" in t for t in out))
+        out = await feed_update(
+            message_update("https://newsite.test/feed.xml", uid=user)
+        )
+        check("заявка уходит админам",
+              any("Заявка отправлена" in t for t in out)
+              and any("Заявка на источник" in t for t in out))
+    finally:
+        source_probe.probe = original
+
+    async with db.session() as s:
+        pending = await repo.pending_source_requests(s)
+    check("заявка записана", len(pending) == 1 and pending[0].user_id == user)
+    req_id = pending[0].id
+
+    before = len(alerts)
+    await feed_update(callback_update(f"sq:no:{req_id}", uid=999))
+    check("посторонний заявку не решает",
+          any("супер-админам" in a for a in alerts[before:]), str(alerts[before:]))
+
+    out = await feed_update(callback_update(f"sq:ok:{req_id}"))
+    async with db.session() as s:
+        created = await repo.source_by_url(s, "https://newsite.test/feed.xml")
+        left = await repo.pending_source_requests(s)
+    check("одобренный источник заводится",
+          created is not None and created.added_by == user and not left)
+    check("автору заявки сообщили", any("добавлен" in t for t in out))
+
+    async with db.session() as s:
+        await repo.delete_source(s, created.id)
+        await repo.clear_filters(s, SCOPE_USER, user)
+        await s.commit()
+
+
+async def test_hide_while_reading() -> None:
+    """Скрыть тег и источник можно прямо из списка новостей."""
+    print("\n🙈 Скрытие на лету")
+    from app.db.models import FILTER_SOURCE, FILTER_TAG, SCOPE_USER
+
+    user = 4245
+    async with db.session() as s:
+        pool = await repo.global_topics(s)
+        topic_id = pool[0].id
+        src = await repo.create_source(s, "rss", "https://hide.test/rss", "Шумная лента")
+        await s.flush()
+        row = await repo.add_item(
+            s, _news_item("Про кубер", "h1", src.id, source_title="Шумная лента",
+                          importance=5)
+        )
+        await repo.set_item_topics(s, row.id, [topic_id])
+        await repo.set_item_tags(s, row.id, [("kubernetes", "Kubernetes", "tech")])
+        await s.commit()
+        news_id, source_id = row.id, src.id
+        tag_id = (await repo.tag_by_slug(s, "kubernetes")).id
+
+    before = len(sent)
+    out = await feed_update(callback_update(f"n:topic:{topic_id}:0:top", uid=user))
+    labels = [b for row in buttons[before:] for b in row]
+    check("теги видны в списке новостей", any("Kubernetes" in t for t in out))
+    check("скрыть тег можно прямо из списка, одной кнопкой",
+          any(b.startswith("🙈 Kubernetes") for b in labels), str(labels))
+
+    before = len(sent)
+    out = await feed_update(
+        callback_update(f"fl|open|0|{topic_id}|0|top|topic", uid=user)
+    )
+    labels = [b for row in buttons[before:] for b in row]
+    check("экран скрытия показывает теги и источники страницы",
+          any("Скрыть из ленты" in t for t in out)
+          and any("Kubernetes" in b for b in labels)
+          and any("Шумная лента" in b for b in labels), str(labels))
+
+    await feed_update(
+        callback_update(f"fl|hsrc|{source_id}|{topic_id}|0|top|topic", uid=user)
+    )
+    async with db.session() as s:
+        off = await repo.filter_ids(s, SCOPE_USER, user, FILTER_SOURCE)
+    check("источник тоже скрывается прямо из чтения", off == {source_id})
+    await feed_update(
+        callback_update(f"fl|hsrc|{source_id}|{topic_id}|0|top|topic", uid=user)
+    )
+
+    await feed_update(
+        callback_update(f"fl|htag|{tag_id}|{topic_id}|0|top|topic", uid=user)
+    )
+    async with db.session() as s:
+        hidden = await repo.filter_ids(s, SCOPE_USER, user, FILTER_TAG)
+    check("тег скрыт одним нажатием", hidden == {tag_id})
+
+    out = await feed_update(callback_update(f"n:topic:{topic_id}:0:top", uid=user))
+    check("скрытая новость пропала из ленты",
+          all("Про кубер" not in t for t in out))
+
+    out = await feed_update(callback_update("fl|my|0|0|0|top|topic", uid=user))
+    check("скрытое видно в «моих фильтрах»", any("Kubernetes" in t for t in out))
+    labels = await feed_buttons(callback_update(f"n:topic:{topic_id}:0:top", uid=user))
+    check("быстрых кнопок скрытия по скрытому тегу больше нет",
+          not any(b.startswith("🙈 Kubernetes") for b in labels), str(labels))
+    await feed_update(callback_update("fl|reset|0|0|0|top|my", uid=user))
+    async with db.session() as s:
+        hidden = await repo.filter_ids(s, SCOPE_USER, user, FILTER_TAG)
+    check("фильтры снимаются целиком", hidden == set())
+
+    labels = await feed_buttons(callback_update("t|list|0|0", uid=user))
+    check("лента листается по тегам",
+          any("Kubernetes" in b for b in labels), str(labels[:6]))
+    out = await feed_update(callback_update(f"t|news|{tag_id}|0", uid=user))
+    check("тег открывает свою ленту", any("Про кубер" in t for t in out))
+
+    async with db.session() as s:
+        await repo.clear_filters(s, SCOPE_USER, user)
+        await repo.delete_source(s, source_id)
+        await s.commit()
+    await _drop_news([news_id])
+
+
 async def main() -> int:
     await db.init(os.environ["DATABASE_URL"])
     await params.load()
@@ -950,10 +1752,20 @@ async def main() -> int:
     await test_params()
     test_keyboards()
     test_topic_links()
+    test_article()
+    await test_tags()
     await test_language()
     await test_render()
+    await test_filters()
+    await test_pipeline()
+    await test_classify_full()
+    await test_summaries()
+    await test_end_to_end()
     await test_new_global_topic()
     await test_handlers()
+    await test_user_sources()
+    await test_hide_while_reading()
+    await bot_and_dp()[0].session.close()
 
     print("\n" + ("💥 Провалено: " + ", ".join(failures) if failures else "✅ Все проверки пройдены"))
     return 1 if failures else 0

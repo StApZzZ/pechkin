@@ -75,13 +75,22 @@ async def main() -> int:
 
     print("\n🔄 Сбор новостей")
     result = await ingest.run_once()
-    print(f"  добавлено {result['added']}, разобрано {result['classified']}, "
+    print(f"  добавлено {result['added']}, вычитано статей {result['read']} "
+          f"(не отдались {result['read_failed']}), разобрано {result['classified']}, "
+          f"саммари по разделам {result['sections']}, "
           f"источников с ошибкой {result['errors']}")
 
     since = digest.period_since()
     async with db.session() as s:
         for topic in await repo.global_topics(s):
             print(f"  {topic.emoji} {topic.title}: {await repo.count_for_topic(s, topic.id, since)}")
+        top = await repo.tags_since(s, since, limit=15)
+        if top:
+            print("  🏷 частые теги: " + ", ".join(f"{t.label} ({t.uses})" for t in top))
+        wrote_headline = sum(
+            1 for i in await repo.latest_items(s, since, limit=200) if i.headline
+        )
+        print(f"  ✍️ новостей со своим заголовком: {wrote_headline}")
         feed = await repo.feed_for_chat(s, int(os.environ["DEFAULT_FEED_CHAT_ID"]))
         feed.next_run_at = datetime.now(timezone.utc) - timedelta(minutes=1)
         await s.commit()

@@ -14,7 +14,7 @@ from ...db import repo
 from .. import keyboards as kb
 from .. import texts
 from ..common import is_super, reply_in_dm
-from . import admin, feeds, mytopics, news
+from . import admin, feeds, mytopics, news, sources
 
 log = logging.getLogger(__name__)
 router = Router(name="menu")
@@ -97,6 +97,13 @@ async def btn_topics(message: Message, state: FSMContext) -> None:
     await state.clear()
     await _touch(message)
     await mytopics.show_my_topics(message, message.from_user.id)
+
+
+@router.message(PRIVATE, F.text == kb.BTN_SOURCES)
+async def btn_sources(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await _touch(message)
+    await sources.show_sources(message, message.from_user.id)
 
 
 @router.message(PRIVATE, F.text == kb.BTN_PLACES)

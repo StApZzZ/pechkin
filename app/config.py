@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     max_items_per_source: int = 40
     news_page_size: int = 5
     ai_batch_size: int = 15
+    ai_batch_chars: int = 24000
+    article_fetch: bool = True
+    article_read_limit: int = 60
+    article_chars: int = 4000
+    max_tags_per_item: int = 5
+    max_user_source_requests: int = 3
+    user_sources: bool = True
     summary_language: str = "русский"
     digest_header: str = "Топ тем"
     digest_footer: str = "Для изучения всех новостей можно перейти в @{bot}"
@@ -76,6 +83,7 @@ class Settings(BaseSettings):
     digest_show_overview: bool = True
     digest_show_day_overview: bool = True
     digest_collapse_quotes: bool = True
+    digest_show_tags: bool = False
     sent_history_days: int = 30
 
     # --- Тестовая площадка (создаётся при первом старте, если задана) ---

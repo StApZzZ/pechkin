@@ -153,14 +153,25 @@ def feed_card_text(feed: Feed, topics: list[Topic]) -> str:
     return "\n".join(lines)
 
 
-def news_line(index: int, item: NewsItem, show_summary: bool = True) -> str:
-    title = html.escape(" ".join(item.title.split())[:180])
+def news_line(
+    index: int, item: NewsItem, show_summary: bool = True, tags: list | None = None
+) -> str:
+    """Новость в списке лички.
+
+    Заголовок — свой, написанный ботом по полному тексту статьи; заголовок
+    источника остаётся по ссылке. Теги показываются всегда: именно по ним в
+    личке скрывают неинтересное, и невидимый тег скрыть невозможно.
+    """
+    title = html.escape(" ".join(item.display_title.split())[:180])
     url = html.escape(item.url, quote=True)
     source = html.escape(item.source_title or "")
     when = fmt_local(item.published_at)
     text = f"{index}. <a href=\"{url}\">{title}</a>\n    <i>{source} · {when}</i>"
     if show_summary and item.summary:
         text += f"\n    {html.escape(' '.join(item.summary.split())[:220])}"
+    marks = " · ".join(html.escape(t.label) for t in (tags or [])[:5])
+    if marks:
+        text += f"\n    🏷 <i>{marks}</i>"
     return text
 
 

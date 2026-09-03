@@ -14,7 +14,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
 )
 
-from . import classify, db, params
+from . import classify, db, params, summaries
 from .config import settings
 from .db import repo
 from .db.models import Feed, NewsItem, Topic
@@ -57,6 +57,7 @@ FOOTER_LIMIT = 600
 # текст, иначе мы теряем границы новостей и не выигрываем ни строчки экрана.
 COLLAPSE_MIN_ITEMS = 2
 COLLAPSE_MIN_CHARS = 240
+TAGS_IN_LINE = 4  # больше не помещается в строку и перестаёт читаться
 EXPANDABLE = "<blockquote expandable>"
 # граница раздела должна читаться сильнее границы новости
 SECTION_GAP = "\n\n\n"
@@ -117,6 +118,7 @@ async def collect_blocks(
     period_hours: int,
     items_per_topic: int,
     exclude_ids: set[int] | None = None,
+    flt: repo.Filters | None = None,
 ) -> list[Block]:
     since = period_since(period_hours)
     # одна новость нередко подходит сразу нескольким темам — в выпуске
@@ -124,7 +126,7 @@ async def collect_blocks(
     taken: set[int] = set(exclude_ids or ())
     blocks: list[Block] = []
     for topic in topics:
-        total = await repo.count_for_topic(s, topic.id, since, taken)
+        total = await repo.count_for_topic(s, topic.id, since, taken, flt)
         items = await repo.items_for_topic(
             s,
             topic.id,
@@ -132,23 +134,41 @@ async def collect_blocks(
             limit=items_per_topic,
             by_importance=True,
             exclude_ids=taken,
+            flt=flt,
         )
         taken.update(i.id for i in items)
         blocks.append(Block(topic=topic, items=items, total=total))
     return blocks
 
 
-def _item_line(n: int, item: NewsItem, show_summary: bool, summaries) -> str:
+def tags_line(tags) -> str:
+    """Строка тегов новости. Решётки нет: их и так много на экране."""
+    names = [t.label for t in (tags or [])][:TAGS_IN_LINE]
+    return " · ".join(html.escape(name) for name in names if name)
+
+
+def _item_line(
+    n: int,
+    item: NewsItem,
+    show_summary: bool,
+    summaries: dict[int, str] | None = None,
+    tags: dict[int, list] | None = None,
+) -> str:
     """Пункт списка: сперва о чём новость, в конце — источник со ссылкой."""
     summary = (summaries or {}).get(item.id, item.summary)
     text = _clip(summary, SUMMARY_LIMIT) if show_summary and summary else ""
     if not text:
-        text = _clip(item.title)
+        # заголовок бота, а не источника: он написан по полному тексту статьи
+        text = _clip(item.display_title)
     # точка перед разделителем «·» выглядит опечаткой, убираем
     text = text[:-1] if text.endswith(".") else text
     url = html.escape(item.url, quote=True)
     source = _clip(item.source_title, SOURCE_LIMIT) or "источник"
-    return f'{n}. {html.escape(text)} · <a href="{url}">{html.escape(source)}</a>'
+    line = f'{n}. {html.escape(text)} · <a href="{url}">{html.escape(source)}</a>'
+    marks = tags_line((tags or {}).get(item.id)) if tags else ""
+    if marks:
+        line += f"\n    <i>{marks}</i>"
+    return line
 
 
 def render_block(
@@ -157,6 +177,7 @@ def render_block(
     summaries: dict[int, str] | None = None,
     overview: str = "",
     collapse: bool = False,
+    tags: dict[int, list] | None = None,
 ) -> str:
     """Раздел выпуска: шапка темы, обзорная фраза и новости-цитаты.
 
@@ -174,7 +195,7 @@ def render_block(
     if not block.items:
         return head + "\n<i>новых новостей нет</i>"
 
-    lines = [_item_line(n, item, show_summary, summaries)
+    lines = [_item_line(n, item, show_summary, summaries, tags)
              for n, item in enumerate(block.items, 1)]
     body = "\n\n".join(lines)
     if collapse and len(lines) >= COLLAPSE_MIN_ITEMS and _page_size(body) >= COLLAPSE_MIN_CHARS:
@@ -196,6 +217,7 @@ def render(
     overviews: dict[int, str] | None = None,
     day_overview: str = "",
     collapse: bool = False,
+    tags: dict[int, list] | None = None,
 ) -> list[str]:
     """Собирает выпуск и режет его на сообщения по границам тем."""
     head = (
@@ -215,7 +237,7 @@ def render(
     size, entities = _page_size(head), _entities(head)
     for block in blocks:
         chunk = render_block(block, show_summary, summaries,
-                             (overviews or {}).get(block.topic.id, ""), collapse)
+                             (overviews or {}).get(block.topic.id, ""), collapse, tags)
         add, ent = _page_size(SECTION_GAP + chunk), _entities(chunk)
         if (size + add > PAGE_LIMIT or entities + ent > ENTITY_LIMIT) and current != head:
             pages.append(current)
@@ -239,28 +261,32 @@ async def build_for_feed(feed: Feed, skip_sent: bool = True) -> tuple[list[str],
     """(страницы выпуска, id использованных новостей). Пусто — публиковать нечего."""
     period = feed_period(feed)
     per_topic = feed_items_per_topic(feed)
+    show_tags = params.get_bool("digest_show_tags")
     async with db.session() as s:
         topics = await repo.feed_topics(s, feed.id)
         if not topics:
             return [], []
         exclude = await repo.sent_ids(s, feed.id) if skip_sent else set()
-        blocks = await collect_blocks(s, topics, period, per_topic, exclude)
+        flt = await repo.feed_filters(s, feed)
+        blocks = await collect_blocks(s, topics, period, per_topic, exclude, flt)
+        used = [item.id for b in blocks for item in b.items]
+        tags = await repo.tags_for_items(s, used) if show_tags else None
     if not any(b.items for b in blocks):
         return [], []
-    summaries = await _localized_summaries(feed, blocks)
-    day, overviews = await _overviews(feed, blocks, summaries)
+    texts = await _localized_summaries(feed, blocks)
+    day, overviews = await _overviews(feed, blocks)
     pages = render(
         blocks,
         feed_header(feed),
         feed_footer(feed),
         period,
         params.get_bool("digest_show_summary"),
-        summaries,
+        texts,
         overviews,
         day,
         params.get_bool("digest_collapse_quotes"),
+        tags,
     )
-    used = [item.id for b in blocks for item in b.items]
     return pages, used
 
 
@@ -276,43 +302,39 @@ async def _localized_summaries(
     language = feed_language(feed)
     if language.strip().casefold() == params.get_str("summary_language").strip().casefold():
         return None
-    items = [item for block in blocks for item in block.items if item.summary]
+    items = [
+        item for block in blocks for item in block.items if item.summary or item.headline
+    ]
     if not items:
         return None
-    translated = await classify.translate([i.summary for i in items], language)
+    translated = await classify.translate(
+        [i.summary or i.display_title for i in items], language
+    )
     return {item.id: text for item, text in zip(items, translated)}
 
 
-async def _overviews(
-    feed: Feed, blocks: list[Block], summaries: dict[int, str] | None = None
-) -> tuple[str, dict[int, str]]:
-    """Обзорные фразы: одна про весь выпуск и по одной на раздел.
+async def _overviews(feed: Feed, blocks: list[Block]) -> tuple[str, dict[int, str]]:
+    """Обзорные фразы выпуска — готовые, из таблицы саммари.
 
-    Рассказывают, о чём подборка, — оценок и советов в них нет. Один запрос к
-    ИИ на весь выпуск. Отказал ИИ или он выключен — фраз просто не будет,
-    выпуск от этого не пострадает.
+    Считаются один раз на всю ленту сразу после разбора новостей
+    (app/summaries.py), поэтому здесь запроса к ИИ нет: площадка либо берёт
+    готовую фразу, либо (при своём языке) один раз получает её перевод.
+
+    Фраза дня — про весь поток новостей. Площадке, которая показывает не все
+    общие темы, она не подходит: в ней сказано и про разделы, которых в выпуске
+    нет. Такому выпуску фразы дня не будет — соврать хуже, чем промолчать.
     """
     day_on = params.get_bool("digest_show_day_overview")
     topic_on = params.get_bool("digest_show_overview")
     sections = [b for b in blocks if b.items]
     if not sections or not (day_on or topic_on):
         return "", {}
-    texts = [
-        [
-            _clip((summaries or {}).get(i.id, i.summary) or i.title, SUMMARY_LIMIT)
-            for i in b.items
-        ]
-        for b in sections
-    ]
-    day, phrases = await classify.overview(
-        [b.topic.title for b in sections], texts, feed_language(feed)
+    shown = {b.topic.id for b in blocks}
+    want_day = day_on and (await summaries.covered_topic_ids()) <= shown
+    day, phrases = await summaries.for_topics(
+        [b.topic.id for b in sections], feed_language(feed), want_day
     )
-    overviews = {
-        b.topic.id: phrase
-        for b, phrase in zip(sections, phrases)
-        if phrase.strip()
-    }
-    return (day if day_on else ""), (overviews if topic_on else {})
+    return (day if want_day else ""), (phrases if topic_on else {})
 
 
 async def _send_one(bot: Bot, chat_id: int, text: str, extra: dict) -> None:

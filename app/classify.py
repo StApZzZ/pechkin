@@ -1,22 +1,28 @@
-"""Раскладка новостей по темам и краткая суть.
+"""Разбор новости: свой заголовок, суть, темы и теги.
 
-Основной путь — ИИ: одна пачка новостей за запрос, ответ JSON.
-Запасной — ключевые слова темы (работает без ключа ИИ и когда провайдер лёг).
+Основной путь — ИИ: одна пачка новостей за запрос, ответ JSON. На вход идёт
+полный текст статьи, вычитанный по ссылке (app/sources/article.py), а не анонс
+из ленты: по анонсу заголовок получается пересказом анонса.
+
+Запасной путь — ключевые слова темы: работает без ключа ИИ и когда провайдер
+лёг. Своего заголовка и тегов он не даёт — только темы и обрезанный текст в
+качестве сути; выпуск от этого беднее, но выходит.
 """
 import logging
 import re
 from dataclasses import dataclass, field
 
-from . import ai, params
+from . import ai, params, tags as tagging
 from .db.models import Topic
 
 log = logging.getLogger(__name__)
 
 def system_prompt() -> str:
     return (
-        "Ты — редактор ленты ИТ-новостей. Тебе дают список тем и список новостей. "
-        "Ты раскладываешь каждую новость по темам, пишешь её суть одной фразой "
-        f"на языке «{params.get_str('summary_language')}» и оцениваешь важность. "
+        "Ты — редактор ленты ИТ-новостей. Тебе дают список тем и тексты новостей. "
+        "По каждой новости ты пишешь свой заголовок и её суть одной фразой "
+        f"на языке «{params.get_str('summary_language')}», раскладываешь новость "
+        "по темам, проставляешь теги и оцениваешь важность. "
         "Отвечаешь строго JSON без пояснений."
     )
 
@@ -31,7 +37,18 @@ SCHEMA = {
                 "type": "object",
                 "properties": {
                     "i": {"type": "integer"},
+                    "title": {"type": "string"},
                     "topics": {"type": "array", "items": {"type": "string"}},
+                    "tags": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "kind": {"type": "string"},
+                            },
+                        },
+                    },
                     "summary": {"type": "string"},
                     "importance": {"type": "integer"},
                 },
@@ -42,13 +59,17 @@ SCHEMA = {
 
 _WORD_EDGE = r"(?<![0-9a-zA-Zа-яёА-ЯЁ])"
 MAX_FALLBACK_TOPICS = 2  # сколько тем максимум даёт разбор по ключевым словам
+HEADLINE_LIMIT = 120
 
 
 @dataclass
 class Verdict:
     topic_ids: list[int] = field(default_factory=list)
+    headline: str = ""
     summary: str = ""
     importance: int = 3
+    # (slug, title, kind) — уже приведённые к канону app/tags.py
+    tags: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 def _kw_pattern(keyword: str) -> re.Pattern | None:
@@ -112,35 +133,66 @@ def match_by_keywords(title: str, body: str, topics: list[Topic]) -> Verdict:
     )
 
 
+def item_text(item) -> str:
+    """Текст новости для разбора: вычитанная статья, иначе анонс из ленты."""
+    article = (getattr(item, "article", "") or "").strip()
+    return article or (getattr(item, "body", "") or "")
+
+
+def _kinds_line() -> str:
+    return ", ".join(f"{k} — {title.lower()}" for k, (title, _) in tagging.KINDS.items())
+
+
 def _build_prompt(items, topics: list[Topic]) -> str:
+    limit = max(400, params.get_int("article_chars"))
+    max_tags = max(1, params.get_int("max_tags_per_item"))
     lines = ["Темы:"]
     for t in topics:
         kw = ", ".join(str(k).rstrip("*") for k in (t.keywords or [])[:14])
         lines.append(f"- t{t.id} — {t.title}" + (f" (о чём: {kw})" if kw else ""))
     lines.append("\nНовости:")
     for idx, item in enumerate(items):
-        body = " ".join((item.body or "").split())[:600]
-        lines.append(f"[{idx}] {item.title}\n{body}")
+        source = getattr(item, "source_title", "") or ""
+        body = " ".join(item_text(item).split())[:limit]
+        head = f"[{idx}] Заголовок источника: {item.title}"
+        if source:
+            head += f"\nИсточник: {source}"
+        lines.append(f"{head}\nТекст:\n{body}")
     lines.append(
-        f"\nСуть пиши на языке «{params.get_str('summary_language')}» "
+        f"\nЗаголовок и суть пиши на языке «{params.get_str('summary_language')}» "
         "независимо от языка исходной новости."
         "\nВерни объект с полем items — по элементу на каждую новость:\n"
-        '{"items": [{"i": <номер новости>, "topics": ["t<id>", ...], '
+        '{"items": [{"i": <номер новости>, '
+        '"title": "<свой заголовок, до 90 символов>", '
         '"summary": "<суть одной фразой, до 180 символов>", '
+        '"topics": ["t<id>", ...], '
+        '"tags": [{"name": "<тег>", "kind": "<вид>"}], '
         '"importance": <1..5>}]}\n'
-        "Правила: в topics только идентификаторы из списка тем — можно несколько "
-        "или пустой массив. Не притягивай новость к теме: если она не про ИТ "
-        "или подходит лишь отдалённо, оставь topics пустым, это нормальный "
-        "ответ. importance — значимость новости для ИТ-специалиста (5 — крупное "
+        "Правила.\n"
+        "title — свой заголовок по тексту новости, а не копия заголовка "
+        "источника: что произошло и с чем. Без кликбейта, без вопросов, без "
+        "многоточий и кавычек по краям.\n"
+        "summary — что из этого следует читателю, одной фразой; не повторяй "
+        "заголовок дословно.\n"
+        "topics — только идентификаторы из списка тем, можно несколько или "
+        "пустой массив. Не притягивай новость к теме: если она не про ИТ или "
+        "подходит лишь отдалённо, оставь topics пустым, это нормальный ответ.\n"
+        f"tags — до {max_tags} штук, вид (kind) один из: {_kinds_line()}. "
+        "Тег — конкретное имя: kubernetes, postgres, go, terraform, gitops, "
+        "code review, sre, бэкенд-разработчик. Общие слова («технологии», "
+        "«разработка», «новости») тегами не бывают: их отбрасывают. Ничего "
+        "конкретного в новости нет — верни пустой массив.\n"
+        "importance — значимость новости для ИТ-специалиста (5 — крупное "
         "событие, 1 — проходная заметка); реклама и розыгрыши — importance 1 и "
-        "пустые topics. Ответь только JSON."
+        "пустые topics.\n"
+        "Ответь только JSON."
     )
     return "\n".join(lines)
 
 
 async def classify_batch(items, topics: list[Topic]) -> list[Verdict]:
-    """Раскладывает пачку новостей. Всегда возвращает по вердикту на новость."""
-    fallback = [match_by_keywords(i.title, i.body, topics) for i in items]
+    """Разбирает пачку новостей. Всегда возвращает по вердикту на новость."""
+    fallback = [match_by_keywords(i.title, item_text(i), topics) for i in items]
     if not items or not topics:
         return fallback
     if not params.get_bool("ai_enabled") or not ai.any_available():
@@ -150,11 +202,12 @@ async def classify_batch(items, topics: list[Topic]) -> list[Verdict]:
             system_prompt(), _build_prompt(items, topics), SCHEMA
         )
     except Exception as e:
-        log.warning("ИИ-классификация не удалась (%s), работаю по ключевым словам", e)
+        log.warning("ИИ-разбор не удался (%s), работаю по ключевым словам", e)
         return fallback
     log.info("Разбор %s новостей выполнил провайдер %s", len(items), provider)
 
     known = {f"t{t.id}": t.id for t in topics}
+    max_tags = max(1, params.get_int("max_tags_per_item"))
     verdicts = list(fallback)
     entries = data.get("items") if isinstance(data, dict) else None
     for entry in entries if isinstance(entries, list) else []:
@@ -176,10 +229,13 @@ async def classify_batch(items, topics: list[Topic]) -> list[Verdict]:
         except (TypeError, ValueError):
             importance = 3
         summary = short_summary(str(entry.get("summary") or ""), 220)
+        headline = short_summary(str(entry.get("title") or ""), HEADLINE_LIMIT)
         verdicts[idx] = Verdict(
             topic_ids=topic_ids or verdicts[idx].topic_ids,
+            headline=headline,
             summary=summary or verdicts[idx].summary,
             importance=min(5, max(1, importance)),
+            tags=tagging.parse(entry.get("tags"), max_tags),
         )
     return verdicts
 

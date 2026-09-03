@@ -1,20 +1,37 @@
 """Операции с БД. Каждая функция принимает открытую AsyncSession."""
+from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import (
+    DAY_SUMMARY,
+    FILTER_SOURCE,
+    FILTER_TAG,
     GLOBAL,
+    MODE_EXCLUDE,
+    MODE_INCLUDE,
+    READ_NEW,
+    READ_OK,
+    READ_SKIP,
+    SCOPE_FEED,
+    SCOPE_USER,
     Feed,
     FeedSent,
     FeedTopic,
+    Filter,
     NewsItem,
+    NewsTag,
     NewsTopic,
     Source,
+    SourceRequest,
+    Tag,
     Topic,
     TopicRequest,
+    TopicSummary,
     User,
+    utcnow,
 )
 
 # --- Пользователи и права ---
@@ -227,8 +244,10 @@ async def source_by_url(s: AsyncSession, url: str) -> Source | None:
     ).scalar_one_or_none()
 
 
-async def create_source(s: AsyncSession, kind: str, url: str, title: str) -> Source:
-    src = Source(kind=kind, url=url, title=title)
+async def create_source(
+    s: AsyncSession, kind: str, url: str, title: str, added_by: int = 0
+) -> Source:
+    src = Source(kind=kind, url=url, title=title, added_by=added_by)
     s.add(src)
     await s.flush()
     return src
@@ -236,6 +255,212 @@ async def create_source(s: AsyncSession, kind: str, url: str, title: str) -> Sou
 
 async def delete_source(s: AsyncSession, source_id: int) -> None:
     await s.execute(delete(Source).where(Source.id == source_id))
+    # у источника нет внешнего ключа из filters — чистим ссылки вручную,
+    # иначе фильтр «скрыть источник 7» переедет на будущий источник с тем же id
+    await s.execute(
+        delete(Filter).where(Filter.kind == FILTER_SOURCE, Filter.ref_id == source_id)
+    )
+
+
+# --- Заявки на источники ---
+
+
+async def create_source_request(
+    s: AsyncSession, user_id: int, kind: str, url: str, title: str
+) -> SourceRequest:
+    req = SourceRequest(user_id=user_id, kind=kind, url=url, title=title)
+    s.add(req)
+    await s.flush()
+    return req
+
+
+async def get_source_request(s: AsyncSession, req_id: int) -> SourceRequest | None:
+    return await s.get(SourceRequest, req_id)
+
+
+async def pending_source_requests(s: AsyncSession) -> list[SourceRequest]:
+    return list(
+        (
+            await s.execute(
+                select(SourceRequest)
+                .where(SourceRequest.status == "pending")
+                .order_by(SourceRequest.id)
+            )
+        ).scalars().all()
+    )
+
+
+async def source_request_by_url(
+    s: AsyncSession, url: str, status: str = "pending"
+) -> SourceRequest | None:
+    return (
+        await s.execute(
+            select(SourceRequest)
+            .where(SourceRequest.url == url, SourceRequest.status == status)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+async def user_source_requests(
+    s: AsyncSession, user_id: int, status: str = "pending"
+) -> list[SourceRequest]:
+    return list(
+        (
+            await s.execute(
+                select(SourceRequest)
+                .where(SourceRequest.user_id == user_id, SourceRequest.status == status)
+                .order_by(SourceRequest.id)
+            )
+        ).scalars().all()
+    )
+
+
+# --- Фильтры ленты: что не показывать, а что показывать только ---
+
+
+@dataclass(frozen=True)
+class Filters:
+    """Разрешённый набор фильтров одного читателя или одной площадки.
+
+    sources/tags — что вычесть из ленты; only_tags — если непусто, оставить
+    только новости хотя бы с одним из этих тегов. Пустой набор — фильтров нет,
+    и запросы остаются ровно такими же, как были до появления фильтров.
+    """
+
+    sources: frozenset[int] = field(default_factory=frozenset)
+    tags: frozenset[int] = field(default_factory=frozenset)
+    only_tags: frozenset[int] = field(default_factory=frozenset)
+
+    def __bool__(self) -> bool:
+        return bool(self.sources or self.tags or self.only_tags)
+
+
+NO_FILTERS = Filters()
+
+
+def _has_tag(tag_ids):
+    """EXISTS-подзапрос «у новости есть один из этих тегов»."""
+    return (
+        select(NewsTag.id)
+        .where(NewsTag.news_id == NewsItem.id, NewsTag.tag_id.in_(tag_ids))
+        .exists()
+    )
+
+
+def _apply_filters(q, flt: "Filters | None"):
+    if not flt:
+        return q
+    if flt.sources:
+        # source_id обнуляется при удалении источника: без явной проверки на
+        # NULL сравнение NOT IN даёт NULL, и такие новости молча пропадают
+        q = q.where(
+            or_(NewsItem.source_id.is_(None), NewsItem.source_id.notin_(flt.sources))
+        )
+    if flt.tags:
+        q = q.where(~_has_tag(flt.tags))
+    if flt.only_tags:
+        q = q.where(_has_tag(flt.only_tags))
+    return q
+
+
+async def filters(s: AsyncSession, scope: str, scope_id: int) -> list[Filter]:
+    return list(
+        (
+            await s.execute(
+                select(Filter)
+                .where(Filter.scope == scope, Filter.scope_id == scope_id)
+                .order_by(Filter.kind, Filter.id)
+            )
+        ).scalars().all()
+    )
+
+
+async def resolve_filters(s: AsyncSession, scope: str, scope_id: int) -> Filters:
+    rows = await filters(s, scope, scope_id)
+    sources = {r.ref_id for r in rows if r.kind == FILTER_SOURCE and r.mode == MODE_EXCLUDE}
+    tags = {r.ref_id for r in rows if r.kind == FILTER_TAG and r.mode == MODE_EXCLUDE}
+    only = {r.ref_id for r in rows if r.kind == FILTER_TAG and r.mode == MODE_INCLUDE}
+    return Filters(frozenset(sources), frozenset(tags - only), frozenset(only))
+
+
+async def user_filters(s: AsyncSession, user_id: int) -> Filters:
+    return await resolve_filters(s, SCOPE_USER, user_id)
+
+
+async def feed_filters(s: AsyncSession, feed: Feed) -> Filters:
+    """Фильтры площадки.
+
+    Личная сводка живёт настройками своего владельца: человек один раз скрыл
+    источник в личке — и в его же сводке этого источника тоже нет. У чата и
+    канала набор свой, его правит тот, кто привёл туда бота.
+    """
+    if feed.kind == "dm":
+        return await resolve_filters(s, SCOPE_USER, feed.owner_id)
+    return await resolve_filters(s, SCOPE_FEED, feed.id)
+
+
+async def filter_ids(
+    s: AsyncSession, scope: str, scope_id: int, kind: str, mode: str = MODE_EXCLUDE
+) -> set[int]:
+    return set(
+        (
+            await s.execute(
+                select(Filter.ref_id).where(
+                    Filter.scope == scope,
+                    Filter.scope_id == scope_id,
+                    Filter.kind == kind,
+                    Filter.mode == mode,
+                )
+            )
+        ).scalars().all()
+    )
+
+
+async def toggle_filter(
+    s: AsyncSession,
+    scope: str,
+    scope_id: int,
+    kind: str,
+    ref_id: int,
+    mode: str = MODE_EXCLUDE,
+) -> bool:
+    """Ставит или снимает фильтр. True — после вызова фильтр стоит.
+
+    Строка на пару (scope, scope_id, kind, ref_id) одна: включить тег в выпуск
+    и одновременно его же скрыть нельзя, поэтому смена режима перезаписывает
+    существующую строку, а не заводит вторую.
+    """
+    row = (
+        await s.execute(
+            select(Filter).where(
+                Filter.scope == scope,
+                Filter.scope_id == scope_id,
+                Filter.kind == kind,
+                Filter.ref_id == ref_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        s.add(Filter(scope=scope, scope_id=scope_id, kind=kind, ref_id=ref_id, mode=mode))
+        await s.flush()
+        return True
+    if row.mode != mode:
+        row.mode = mode
+        await s.flush()
+        return True
+    await s.delete(row)
+    await s.flush()
+    return False
+
+
+async def clear_filters(
+    s: AsyncSession, scope: str, scope_id: int, kind: str | None = None
+) -> int:
+    q = delete(Filter).where(Filter.scope == scope, Filter.scope_id == scope_id)
+    if kind:
+        q = q.where(Filter.kind == kind)
+    return (await s.execute(q)).rowcount or 0
 
 
 # --- Новости ---
@@ -269,17 +494,67 @@ async def add_item(s: AsyncSession, item: NewsItem) -> NewsItem:
     return item
 
 
-async def unclassified_items(s: AsyncSession, limit: int) -> list[NewsItem]:
+async def unread_items(s: AsyncSession, limit: int) -> list[NewsItem]:
+    """Новости, по ссылкам которых бот ещё не ходил. Свежие — первыми.
+
+    Порядок по дате, а не по id: если источник разом отдал сотню старых
+    записей, свежая новость не должна ждать, пока бот дочитает весь архив.
+    """
     return list(
         (
             await s.execute(
                 select(NewsItem)
-                .where(NewsItem.classified.is_(False))
-                .order_by(NewsItem.id)
+                .where(NewsItem.read_state == READ_NEW)
+                .order_by(NewsItem.published_at.desc())
                 .limit(limit)
             )
         ).scalars().all()
     )
+
+
+async def unclassified_items(s: AsyncSession, limit: int) -> list[NewsItem]:
+    """Разобранное берём только после вычитывания: иначе ИИ напишет заголовок
+    по анонсу из ленты за минуту до того, как приедет полный текст."""
+    return list(
+        (
+            await s.execute(
+                select(NewsItem)
+                .where(NewsItem.classified.is_(False), NewsItem.read_state != READ_NEW)
+                .order_by(NewsItem.published_at.desc())
+                .limit(limit)
+            )
+        ).scalars().all()
+    )
+
+
+async def mark_unread_skipped(s: AsyncSession) -> int:
+    """Снимает с очереди вычитывания всё, что в ней стоит."""
+    return (
+        await s.execute(
+            update(NewsItem)
+            .where(NewsItem.read_state == READ_NEW)
+            .values(read_state=READ_SKIP)
+        )
+    ).rowcount or 0
+
+
+async def mark_for_reread(s: AsyncSession, since: datetime) -> int:
+    """Возвращает свежие новости в очередь вычитывания."""
+    return (
+        await s.execute(
+            update(NewsItem)
+            .where(NewsItem.published_at >= since, NewsItem.read_state != READ_OK)
+            .values(read_state=READ_NEW, read_error=None)
+        )
+    ).rowcount or 0
+
+
+async def count_unread(s: AsyncSession) -> int:
+    return (
+        await s.execute(
+            select(func.count(NewsItem.id)).where(NewsItem.read_state == READ_NEW)
+        )
+    ).scalar_one()
 
 
 async def set_item_topics(s: AsyncSession, news_id: int, topic_ids: list[int]) -> None:
@@ -309,9 +584,10 @@ async def count_for_topic(
     topic_id: int,
     since: datetime,
     exclude_ids: set[int] | None = None,
+    flt: Filters | None = None,
 ) -> int:
-    """Сколько новостей темы за период. exclude_ids — те же исключения, что и
-    у items_for_topic: иначе выпуск обещает новости, которые уже показаны."""
+    """Сколько новостей темы за период. exclude_ids и flt — те же исключения,
+    что и у items_for_topic: иначе выпуск обещает новости, которых не покажет."""
     q = (
         select(func.count(NewsItem.id))
         .join(NewsTopic, NewsTopic.news_id == NewsItem.id)
@@ -319,7 +595,7 @@ async def count_for_topic(
     )
     if exclude_ids:
         q = q.where(NewsItem.id.notin_(exclude_ids))
-    return (await s.execute(q)).scalar_one()
+    return (await s.execute(_apply_filters(q, flt))).scalar_one()
 
 
 async def items_for_topic(
@@ -330,6 +606,7 @@ async def items_for_topic(
     offset: int = 0,
     by_importance: bool = False,
     exclude_ids: set[int] | None = None,
+    flt: Filters | None = None,
 ) -> list[NewsItem]:
     order = (
         (NewsItem.importance.desc(), NewsItem.published_at.desc())
@@ -343,35 +620,312 @@ async def items_for_topic(
     )
     if exclude_ids:
         q = q.where(NewsItem.id.notin_(exclude_ids))
-    q = q.order_by(*order).limit(limit).offset(offset)
+    q = _apply_filters(q, flt).order_by(*order).limit(limit).offset(offset)
     return list((await s.execute(q)).scalars().all())
 
 
-async def latest_items(s: AsyncSession, since: datetime, limit: int, offset: int = 0):
-    return list(
-        (
-            await s.execute(
-                select(NewsItem)
-                .where(NewsItem.published_at >= since)
-                .order_by(NewsItem.published_at.desc())
-                .limit(limit)
-                .offset(offset)
-            )
-        ).scalars().all()
-    )
+async def latest_items(
+    s: AsyncSession,
+    since: datetime,
+    limit: int,
+    offset: int = 0,
+    flt: Filters | None = None,
+):
+    q = select(NewsItem).where(NewsItem.published_at >= since)
+    q = _apply_filters(q, flt)
+    q = q.order_by(NewsItem.published_at.desc()).limit(limit).offset(offset)
+    return list((await s.execute(q)).scalars().all())
 
 
-async def count_since(s: AsyncSession, since: datetime) -> int:
-    return (
-        await s.execute(
-            select(func.count(NewsItem.id)).where(NewsItem.published_at >= since)
-        )
-    ).scalar_one()
+async def count_since(
+    s: AsyncSession, since: datetime, flt: Filters | None = None
+) -> int:
+    q = select(func.count(NewsItem.id)).where(NewsItem.published_at >= since)
+    return (await s.execute(_apply_filters(q, flt))).scalar_one()
 
 
 async def purge_items_before(s: AsyncSession, before: datetime) -> int:
     result = await s.execute(delete(NewsItem).where(NewsItem.published_at < before))
     return result.rowcount or 0
+
+
+# --- Теги ---
+
+
+async def get_tag(s: AsyncSession, tag_id: int) -> Tag | None:
+    return await s.get(Tag, tag_id)
+
+
+async def tag_by_slug(s: AsyncSession, slug: str) -> Tag | None:
+    return (
+        await s.execute(select(Tag).where(Tag.slug == slug))
+    ).scalar_one_or_none()
+
+
+async def _canonical(s: AsyncSession, tag: Tag) -> Tag:
+    """Тег, к которому склеили этот. Цепочку разворачиваем не глубже трёх
+    шагов: склейка склейки — уже подозрительно, а цикл повесил бы сборщик."""
+    seen: set[int] = set()
+    for _ in range(3):
+        if tag.alias_of is None or tag.alias_of in seen:
+            return tag
+        seen.add(tag.id)
+        target = await s.get(Tag, tag.alias_of)
+        if target is None:
+            return tag
+        tag = target
+    return tag
+
+
+async def ensure_tag(s: AsyncSession, slug: str, title: str, kind: str) -> Tag:
+    """Тег по канону: находит существующий (с учётом склеек) либо заводит новый."""
+    tag = await tag_by_slug(s, slug)
+    if tag is None:
+        tag = Tag(slug=slug, title=title[:64], kind=kind)
+        s.add(tag)
+        await s.flush()
+        return tag
+    if not tag.title and title:
+        tag.title = title[:64]
+    return await _canonical(s, tag)
+
+
+async def set_item_tags(
+    s: AsyncSession, news_id: int, entries: list[tuple[str, str, str]]
+) -> list[Tag]:
+    """Проставляет новости теги (slug, title, kind), заменяя прежние."""
+    await s.execute(delete(NewsTag).where(NewsTag.news_id == news_id))
+    out: list[Tag] = []
+    linked: set[int] = set()
+    for slug, title, kind in entries:
+        tag = await ensure_tag(s, slug, title, kind)
+        if tag.id in linked:
+            continue  # два синонима склеились в один тег
+        linked.add(tag.id)
+        tag.uses += 1
+        s.add(NewsTag(news_id=news_id, tag_id=tag.id))
+        out.append(tag)
+    await s.flush()
+    return out
+
+
+async def tags_for_items(
+    s: AsyncSession, news_ids: list[int], with_hidden: bool = False
+) -> dict[int, list[Tag]]:
+    """Теги пачки новостей одним запросом — иначе список из пяти новостей
+    превращается в пять запросов на каждой перелистанной странице."""
+    if not news_ids:
+        return {}
+    q = (
+        select(NewsTag.news_id, Tag)
+        .join(Tag, Tag.id == NewsTag.tag_id)
+        .where(NewsTag.news_id.in_(news_ids))
+    )
+    if not with_hidden:
+        q = q.where(Tag.hidden.is_(False))
+    out: dict[int, list[Tag]] = {}
+    for news_id, tag in (await s.execute(q.order_by(NewsTag.id))).all():
+        out.setdefault(news_id, []).append(tag)
+    return out
+
+
+async def tags_page(
+    s: AsyncSession,
+    limit: int,
+    offset: int = 0,
+    kind: str | None = None,
+    with_hidden: bool = False,
+) -> list[Tag]:
+    """Справочник тегов: сначала частые, дальше по алфавиту."""
+    q = select(Tag).where(Tag.alias_of.is_(None))
+    if not with_hidden:
+        q = q.where(Tag.hidden.is_(False))
+    if kind:
+        q = q.where(Tag.kind == kind)
+    q = q.order_by(Tag.uses.desc(), Tag.slug).limit(limit).offset(offset)
+    return list((await s.execute(q)).scalars().all())
+
+
+async def count_tags(
+    s: AsyncSession, kind: str | None = None, with_hidden: bool = False
+) -> int:
+    q = select(func.count(Tag.id)).where(Tag.alias_of.is_(None))
+    if not with_hidden:
+        q = q.where(Tag.hidden.is_(False))
+    if kind:
+        q = q.where(Tag.kind == kind)
+    return (await s.execute(q)).scalar_one()
+
+
+async def tags_since(s: AsyncSession, since: datetime, limit: int = 40) -> list[Tag]:
+    """Теги, встречавшиеся за период, — по убыванию числа новостей.
+
+    Именно они годятся для выбора: справочник помнит всё, что попадалось за
+    месяцы, а фильтровать человек хочет то, что видит сегодня.
+    """
+    counts = (
+        select(NewsTag.tag_id, func.count(NewsTag.id).label("n"))
+        .join(NewsItem, NewsItem.id == NewsTag.news_id)
+        .where(NewsItem.published_at >= since)
+        .group_by(NewsTag.tag_id)
+        .subquery()
+    )
+    q = (
+        select(Tag)
+        .join(counts, counts.c.tag_id == Tag.id)
+        .where(Tag.hidden.is_(False))
+        .order_by(counts.c.n.desc(), Tag.slug)
+        .limit(limit)
+    )
+    return list((await s.execute(q)).scalars().all())
+
+
+async def tags_by_ids(s: AsyncSession, tag_ids) -> list[Tag]:
+    ids = list(tag_ids)
+    if not ids:
+        return []
+    return list(
+        (await s.execute(select(Tag).where(Tag.id.in_(ids)).order_by(Tag.slug)))
+        .scalars().all()
+    )
+
+
+async def refresh_tag_uses(s: AsyncSession) -> None:
+    """Пересчитывает «на скольких новостях стоит тег» по факту связей."""
+    counter = (
+        select(func.count(NewsTag.id))
+        .where(NewsTag.tag_id == Tag.id)
+        .scalar_subquery()
+    )
+    await s.execute(update(Tag).where(Tag.alias_of.is_(None)).values(uses=counter))
+
+
+async def purge_unused_tags(s: AsyncSession) -> int:
+    """Удаляет теги, за которые больше ничего не держится.
+
+    Синонимы и теги, на которые у кого-то стоит фильтр, остаются: без них
+    «скрыть kubernetes» превратилось бы в фильтр по несуществующему id.
+    """
+    used = select(Filter.ref_id).where(Filter.kind == FILTER_TAG)
+    aliased = select(Tag.alias_of).where(Tag.alias_of.is_not(None))
+    return (
+        await s.execute(
+            delete(Tag).where(
+                Tag.uses == 0,
+                Tag.alias_of.is_(None),
+                Tag.id.notin_(used),
+                Tag.id.notin_(aliased),
+                ~select(NewsTag.id).where(NewsTag.tag_id == Tag.id).exists(),
+            )
+        )
+    ).rowcount or 0
+
+
+async def merge_tags(s: AsyncSession, src_id: int, dst_id: int) -> int:
+    """Склеивает тег src в dst: связи переезжают, сам тег становится синонимом.
+
+    Тег не удаляется намеренно: на него могут стоять фильтры пользователей, и
+    строка-синоним даёт им доехать до нового тега вместо тихой пропажи.
+    """
+    if src_id == dst_id:
+        return 0
+    src = await s.get(Tag, src_id)
+    dst = await s.get(Tag, dst_id)
+    if src is None or dst is None:
+        return 0
+    known = set(
+        (
+            await s.execute(select(NewsTag.news_id).where(NewsTag.tag_id == dst_id))
+        ).scalars().all()
+    )
+    moved = 0
+    rows = (
+        await s.execute(select(NewsTag).where(NewsTag.tag_id == src_id))
+    ).scalars().all()
+    for row in rows:
+        if row.news_id in known:
+            await s.delete(row)
+            continue
+        row.tag_id = dst_id
+        known.add(row.news_id)
+        moved += 1
+    dst.uses += moved
+    src.uses = 0
+    src.alias_of = dst_id
+    src.hidden = True
+    await s.execute(
+        update(Filter)
+        .where(Filter.kind == FILTER_TAG, Filter.ref_id == src_id)
+        .values(ref_id=dst_id)
+    )
+    await s.flush()
+    return moved
+
+
+# --- Саммари тем ---
+
+
+async def save_summary(
+    s: AsyncSession,
+    topic_id: int,
+    language: str,
+    text: str,
+    news_count: int = 0,
+    period_hours: int = 24,
+) -> None:
+    row = (
+        await s.execute(
+            select(TopicSummary).where(
+                TopicSummary.topic_id == topic_id, TopicSummary.language == language
+            )
+        )
+    ).scalar_one_or_none()
+    now = utcnow()
+    if row is None:
+        s.add(
+            TopicSummary(
+                topic_id=topic_id,
+                language=language,
+                text=text,
+                news_count=news_count,
+                period_hours=period_hours,
+                built_at=now,
+            )
+        )
+    else:
+        row.text = text
+        row.news_count = news_count
+        row.period_hours = period_hours
+        row.built_at = now
+    await s.flush()
+
+
+async def summaries(s: AsyncSession, language: str) -> dict[int, TopicSummary]:
+    rows = (
+        await s.execute(
+            select(TopicSummary).where(TopicSummary.language == language)
+        )
+    ).scalars().all()
+    return {row.topic_id: row for row in rows}
+
+
+async def drop_summaries(s: AsyncSession, topic_id: int | None = None) -> int:
+    q = delete(TopicSummary)
+    if topic_id is not None:
+        q = q.where(TopicSummary.topic_id == topic_id)
+    return (await s.execute(q)).rowcount or 0
+
+
+async def prune_summaries(s: AsyncSession, keep_ids) -> int:
+    """Убирает фразы тем, по которым за период новостей уже нет.
+
+    Иначе раздел, замолчавший неделю назад, продолжал бы показывать позапрошлое
+    саммари — а это ровно та ошибка, которую труднее всего заметить.
+    """
+    ids = list(keep_ids) or [DAY_SUMMARY]
+    return (
+        await s.execute(delete(TopicSummary).where(TopicSummary.topic_id.notin_(ids)))
+    ).rowcount or 0
 
 
 # --- Площадки ---
@@ -475,6 +1029,11 @@ async def all_feeds(s: AsyncSession, kind: str | None = None) -> list[Feed]:
 
 async def delete_feed(s: AsyncSession, feed_id: int) -> None:
     await s.execute(delete(Feed).where(Feed.id == feed_id))
+    # у filters нет внешнего ключа на площадку (таблица общая с фильтрами
+    # пользователей) — чистим сами, иначе набор переедет к будущей площадке
+    await s.execute(
+        delete(Filter).where(Filter.scope == SCOPE_FEED, Filter.scope_id == feed_id)
+    )
 
 
 async def due_feeds(s: AsyncSession, now: datetime) -> list[Feed]:
@@ -565,16 +1124,22 @@ async def stats(s: AsyncSession, since: datetime) -> dict:
             q = q.where(w)
         return (await s.execute(q)).scalar_one()
 
+    pending_topics = await count(TopicRequest, TopicRequest.status == "pending")
+    pending_sources = await count(SourceRequest, SourceRequest.status == "pending")
     return {
         "news_period": await count(NewsItem, NewsItem.published_at >= since),
         "news_total": await count(NewsItem),
         "topics_global": await count(Topic, Topic.owner_id == GLOBAL),
         "topics_personal": await count(Topic, Topic.owner_id != GLOBAL),
+        "tags": await count(Tag, Tag.alias_of.is_(None), Tag.hidden.is_(False)),
         "sources_on": await count(Source, Source.enabled.is_(True)),
         "sources_bad": await count(Source, Source.last_error.is_not(None)),
         "feeds": await count(Feed),
         "feeds_on": await count(Feed, Feed.enabled.is_(True)),
         "users": await count(User),
-        "pending": await count(TopicRequest, TopicRequest.status == "pending"),
+        "pending_topics": pending_topics,
+        "pending_sources": pending_sources,
+        "pending": pending_topics + pending_sources,
         "unclassified": await count(NewsItem, NewsItem.classified.is_(False)),
+        "unread": await count(NewsItem, NewsItem.read_state == READ_NEW),
     }

@@ -20,6 +20,7 @@ PRIVATE_COMMANDS = [
     BotCommand(command="news", description="Новости по темам"),
     BotCommand(command="digest", description="Моя сводка"),
     BotCommand(command="mytopics", description="Мои темы"),
+    BotCommand(command="sources", description="Мои источники"),
     BotCommand(command="id", description="ID чата"),
     BotCommand(command="help", description="Помощь"),
 ]

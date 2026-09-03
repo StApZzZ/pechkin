@@ -10,13 +10,14 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from .. import params
-from ..db.models import Feed, Source, Topic
+from .. import params, tags as tagging
+from ..db.models import Feed, Source, Tag, Topic
 from ..timeutil import DAY_NAMES, parse_times
 
 BTN_NEWS = "📰 Новости"
 BTN_DIGEST = "📬 Моя сводка"
 BTN_TOPICS = "🧩 Мои темы"
+BTN_SOURCES = "📡 Источники"
 BTN_PLACES = "📣 Площадки"
 BTN_ADMIN = "⚙️ Админка"
 BTN_HELP = "ℹ️ Помощь"
@@ -25,8 +26,16 @@ BTN_PICK_GROUP = "👥 Выбрать группу"
 BTN_CANCEL = "✖️ Отмена"
 
 MENU_TEXTS = {
-    BTN_NEWS, BTN_DIGEST, BTN_TOPICS, BTN_PLACES, BTN_ADMIN, BTN_HELP, BTN_CANCEL,
+    BTN_NEWS, BTN_DIGEST, BTN_TOPICS, BTN_SOURCES, BTN_PLACES, BTN_ADMIN,
+    BTN_HELP, BTN_CANCEL,
 }
+
+# Сколько строк влезает в экран, не превращая список в свиток
+PAGE_SOURCES = 8
+PAGE_TAGS = 12
+# Сколько тегов текущей страницы предлагаем скрыть прямо под списком новостей:
+# «сразу исключить» должно быть одним нажатием, а не походом в настройки
+QUICK_HIDE = 3
 
 TIME_PRESETS = ["07:00", "08:00", "09:00", "10:00", "12:00", "15:00", "18:00", "21:00"]
 PERIOD_PRESETS = [6, 12, 24, 48, 72]
@@ -75,12 +84,60 @@ class ParamCb(CallbackData, prefix="pr"):
     key: str = ""
 
 
+class SrcCb(CallbackData, prefix="s", sep="|"):
+    """Личный список источников: что читать, а что нет."""
+
+    action: str  # list | tog | add | mine | all | none
+    id: int = 0
+    page: int = 0
+
+
+class SrcReqCb(CallbackData, prefix="sq"):
+    """Решение админа по заявке на источник."""
+
+    action: str  # ok | no
+    id: int = 0
+
+
+class FltCb(CallbackData, prefix="fl", sep="|"):
+    """Скрытие тегов и источников прямо во время листания новостей.
+
+    Контекст страницы (тема, номер, порядок) едет в самой кнопке: после
+    скрытия человек должен вернуться ровно туда, где был.
+    """
+
+    action: str  # hide | open | tag | src | my | reset | back
+    ref: int = 0
+    topic_id: int = 0
+    page: int = 0
+    mode: str = "top"
+    view: str = "topic"  # topic | fresh | tag
+
+
+class TagCb(CallbackData, prefix="t", sep="|"):
+    """Теги: просмотр ленты по тегу и справочник в админке."""
+
+    action: str  # list | news | admin | open | hide | kind | merge
+    id: int = 0
+    page: int = 0
+
+
+class FeedFltCb(CallbackData, prefix="ff", sep="|"):
+    """Фильтры площадки: свой набор тегов и источников у канала или чата."""
+
+    action: str  # menu | tags | srcs | tag | src | reset
+    id: int = 0   # площадка
+    ref: int = 0  # тег или источник
+    page: int = 0
+
+
 # --- Главное меню ---
 
 def main_menu(is_super: bool = False) -> ReplyKeyboardMarkup:
     rows = [
         [KeyboardButton(text=BTN_NEWS), KeyboardButton(text=BTN_DIGEST)],
-        [KeyboardButton(text=BTN_TOPICS), KeyboardButton(text=BTN_PLACES)],
+        [KeyboardButton(text=BTN_TOPICS), KeyboardButton(text=BTN_SOURCES)],
+        [KeyboardButton(text=BTN_PLACES)],
     ]
     last = [KeyboardButton(text=BTN_HELP)]
     if is_super:
@@ -148,7 +205,9 @@ def cancel_kb() -> ReplyKeyboardMarkup:
 
 # --- Новости в личке ---
 
-def news_topics_kb(topics: list[Topic], counts: dict[int, int]) -> InlineKeyboardMarkup:
+def news_topics_kb(
+    topics: list[Topic], counts: dict[int, int], filters_on: int = 0
+) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     for t in topics:
         mark = "" if t.is_global else "★ "
@@ -163,12 +222,29 @@ def news_topics_kb(topics: list[Topic], counts: dict[int, int]) -> InlineKeyboar
             callback_data=NewsCb(action="fresh", page=0).pack(),
         )
     )
+    b.row(
+        InlineKeyboardButton(
+            text="🏷 По тегам", callback_data=TagCb(action="list", page=0).pack()
+        ),
+        InlineKeyboardButton(
+            text=f"🎛 Мои фильтры ({filters_on})" if filters_on else "🎛 Мои фильтры",
+            callback_data=FltCb(action="my").pack(),
+        ),
+    )
     return b.as_markup()
 
 
 def news_page_kb(
-    topic_id: int, page: int, pages: int, mode: str, action: str = "topic"
+    topic_id: int,
+    page: int,
+    pages: int,
+    mode: str,
+    action: str = "topic",
+    quick: list[Tag] | None = None,
 ) -> InlineKeyboardMarkup:
+    """Листалка новостей. quick — теги страницы, которые можно скрыть в одно
+    нажатие: решение «это мне не интересно» приходит во время чтения, и
+    отправлять за ним в отдельный раздел настроек — значит его не получить."""
     b = InlineKeyboardBuilder()
     nav: list[InlineKeyboardButton] = []
     if page > 0:
@@ -201,11 +277,215 @@ def news_page_kb(
                 ).pack(),
             )
         )
+    view = "topic" if action == "topic" else "fresh"
+    hide = [
+        InlineKeyboardButton(
+            text=f"🙈 {t.label}"[:24],
+            callback_data=FltCb(
+                action="tag", ref=t.id, topic_id=topic_id, page=page,
+                mode=mode, view=view,
+            ).pack(),
+        )
+        for t in (quick or [])[:QUICK_HIDE]
+    ]
+    if hide:
+        b.row(*hide)
+    b.row(
+        InlineKeyboardButton(
+            text="🙈 Скрыть тег или источник",
+            callback_data=FltCb(
+                action="open", topic_id=topic_id, page=page, mode=mode, view=view
+            ).pack(),
+        )
+    )
     b.row(
         InlineKeyboardButton(
             text="🗂 К темам", callback_data=NewsCb(action="topics").pack()
         )
     )
+    return b.as_markup()
+
+
+def hide_kb(
+    tags: list[Tag],
+    sources: list[Source],
+    hidden_tags: set[int],
+    hidden_sources: set[int],
+    ctx: FltCb,
+) -> InlineKeyboardMarkup:
+    """Что из показанного на странице убрать из ленты навсегда."""
+    # htag/hsrc, а не tag/src: с этого экрана обычно снимают несколько тегов
+    # подряд, и после каждого нажатия человек должен оставаться здесь же
+    b = InlineKeyboardBuilder()
+    for t in tags:
+        mark = "🚫" if t.id in hidden_tags else "🏷"
+        b.button(
+            text=f"{mark} {t.label}"[:32],
+            callback_data=ctx.model_copy(update={"action": "htag", "ref": t.id}),
+        )
+    b.adjust(2)
+    rows = InlineKeyboardBuilder()
+    for src in sources:
+        mark = "🚫" if src.id in hidden_sources else "📡"
+        rows.button(
+            text=f"{mark} {src.title or src.url}"[:40],
+            callback_data=ctx.model_copy(update={"action": "hsrc", "ref": src.id}),
+        )
+    rows.adjust(1)
+    b.attach(rows)
+    b.row(
+        InlineKeyboardButton(
+            text="↩️ К новостям",
+            callback_data=ctx.model_copy(update={"action": "back", "ref": 0}).pack(),
+        )
+    )
+    return b.as_markup()
+
+
+def my_filters_kb(tags: list[Tag], sources: list[Source]) -> InlineKeyboardMarkup:
+    """Всё скрытое — с возможностью вернуть."""
+    b = InlineKeyboardBuilder()
+    for t in tags:
+        b.button(
+            text=f"↩️ 🏷 {t.label}"[:32],
+            callback_data=FltCb(action="tag", ref=t.id, view="my"),
+        )
+    b.adjust(2)
+    rows = InlineKeyboardBuilder()
+    for src in sources:
+        rows.button(
+            text=f"↩️ 📡 {src.title or src.url}"[:40],
+            callback_data=FltCb(action="src", ref=src.id, view="my"),
+        )
+    rows.adjust(1)
+    b.attach(rows)
+    if tags or sources:
+        b.row(
+            InlineKeyboardButton(
+                text="♻️ Вернуть всё",
+                callback_data=FltCb(action="reset", view="my").pack(),
+            )
+        )
+    b.row(
+        InlineKeyboardButton(
+            text="🗂 К темам", callback_data=NewsCb(action="topics").pack()
+        )
+    )
+    return b.as_markup()
+
+
+def _pager(builder: InlineKeyboardBuilder, page: int, pages: int, make) -> None:
+    """Стрелки листания, если страниц больше одной."""
+    if pages <= 1:
+        return
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="◀️", callback_data=make(page - 1)))
+    nav.append(
+        InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="noop")
+    )
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text="▶️", callback_data=make(page + 1)))
+    builder.row(*nav)
+
+
+def tags_browse_kb(
+    tags: list[Tag], page: int, pages: int, hidden: set[int]
+) -> InlineKeyboardMarkup:
+    """Теги за период: открыть ленту по тегу или сразу его скрыть."""
+    b = InlineKeyboardBuilder()
+    for t in tags:
+        mark = "🚫" if t.id in hidden else tagging.KINDS.get(t.kind, ("", "🏷"))[1]
+        b.button(
+            text=f"{mark} {t.label}"[:32],
+            callback_data=TagCb(action="news", id=t.id, page=0),
+        )
+    b.adjust(2)
+    _pager(b, page, pages, lambda p: TagCb(action="list", page=p).pack())
+    b.row(
+        InlineKeyboardButton(
+            text="🗂 К темам", callback_data=NewsCb(action="topics").pack()
+        )
+    )
+    return b.as_markup()
+
+
+def tag_news_kb(tag_id: int, page: int, pages: int, hidden: bool) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    _pager(b, page, pages, lambda p: TagCb(action="news", id=tag_id, page=p).pack())
+    b.row(
+        InlineKeyboardButton(
+            text="↩️ Вернуть в ленту" if hidden else "🙈 Скрыть этот тег",
+            # topic_id здесь — id тега: во view=tag лента листается по нему
+            callback_data=FltCb(
+                action="tag", ref=tag_id, topic_id=tag_id, page=page, view="tag"
+            ).pack(),
+        )
+    )
+    b.row(
+        InlineKeyboardButton(
+            text="🏷 К тегам", callback_data=TagCb(action="list", page=0).pack()
+        ),
+        InlineKeyboardButton(
+            text="🗂 К темам", callback_data=NewsCb(action="topics").pack()
+        ),
+    )
+    return b.as_markup()
+
+
+# --- Личные источники ---
+
+def sources_kb(
+    sources: list[Source],
+    muted: set[int],
+    page: int,
+    pages: int,
+    can_add: bool,
+    pending: int = 0,
+) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    for src in sources:
+        mark = "🚫" if src.id in muted else "✅"
+        b.button(
+            text=f"{mark} {src.title or src.url}"[:60],
+            callback_data=SrcCb(action="tog", id=src.id, page=page),
+        )
+    b.adjust(1)
+    _pager(b, page, pages, lambda p: SrcCb(action="list", page=p).pack())
+    if muted:
+        b.row(
+            InlineKeyboardButton(
+                text="♻️ Включить все",
+                callback_data=SrcCb(action="all", page=page).pack(),
+            )
+        )
+    if can_add:
+        b.row(
+            InlineKeyboardButton(
+                text="➕ Предложить источник",
+                callback_data=SrcCb(action="add").pack(),
+            )
+        )
+    if pending:
+        b.row(
+            InlineKeyboardButton(
+                text=f"⏳ Мои заявки ({pending})",
+                callback_data=SrcCb(action="mine").pack(),
+            )
+        )
+    return b.as_markup()
+
+
+def source_request_kb(req_id: int) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="✅ Добавить источник", callback_data=SrcReqCb(action="ok", id=req_id))
+    b.button(text="❌ Отклонить", callback_data=SrcReqCb(action="no", id=req_id))
+    return b.as_markup()
+
+
+def back_to_sources_kb() -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="◀️ К источникам", callback_data=SrcCb(action="list", page=0))
     return b.as_markup()
 
 
@@ -265,6 +545,7 @@ def feed_card_kb(feed: Feed, with_back: bool = True) -> InlineKeyboardMarkup:
     b.button(text="⏱ Период", callback_data=FeedCb(action="period", id=feed.id))
     b.button(text="🔢 Новостей в теме", callback_data=FeedCb(action="items", id=feed.id))
     b.button(text="🌐 Язык", callback_data=FeedCb(action="lang", id=feed.id))
+    b.button(text="🎯 Фильтры", callback_data=FeedFltCb(action="menu", id=feed.id))
     if feed.kind != "dm":
         b.button(text="🧵 Топик форума", callback_data=FeedCb(action="thread", id=feed.id))
     b.button(text="▶️ Опубликовать сейчас", callback_data=FeedCb(action="run", id=feed.id))
@@ -274,9 +555,9 @@ def feed_card_kb(feed: Feed, with_back: bool = True) -> InlineKeyboardMarkup:
     )
     b.button(text="🗑 Удалить", callback_data=FeedCb(action="del", id=feed.id))
     if feed.kind == "dm":
-        b.adjust(2, 2, 2, 1, 2)
+        b.adjust(2, 2, 2, 1, 1, 2)
     else:
-        b.adjust(2, 2, 2, 1, 1, 2)  # у чатов добавляется кнопка топика
+        b.adjust(2, 2, 2, 2, 1, 2)  # у чатов добавляется кнопка топика
     if with_back and feed.kind != "dm":
         b.row(
             InlineKeyboardButton(
@@ -450,6 +731,86 @@ def feed_thread_kb(feed: Feed) -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
+def feed_filters_kb(feed: Feed, tags_on: int, sources_off: int) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(
+        text=f"🏷 Теги ({tags_on})" if tags_on else "🏷 Теги",
+        callback_data=FeedFltCb(action="tags", id=feed.id, page=0),
+    )
+    b.button(
+        text=f"📡 Источники ({sources_off})" if sources_off else "📡 Источники",
+        callback_data=FeedFltCb(action="srcs", id=feed.id, page=0),
+    )
+    b.adjust(2)
+    if tags_on or sources_off:
+        b.row(
+            InlineKeyboardButton(
+                text="♻️ Снять все фильтры",
+                callback_data=FeedFltCb(action="reset", id=feed.id).pack(),
+            )
+        )
+    b.row(
+        InlineKeyboardButton(
+            text="◀️ Назад", callback_data=FeedCb(action="open", id=feed.id).pack()
+        )
+    )
+    return b.as_markup()
+
+
+def feed_tags_kb(
+    feed_id: int,
+    tags: list[Tag],
+    include: set[int],
+    exclude: set[int],
+    page: int,
+    pages: int,
+) -> InlineKeyboardMarkup:
+    """Три состояния тега по кругу: ☐ не важен → ✅ только он → 🚫 скрыть."""
+    b = InlineKeyboardBuilder()
+    for t in tags:
+        mark = "✅" if t.id in include else "🚫" if t.id in exclude else "☐"
+        b.button(
+            text=f"{mark} {t.label}"[:32],
+            callback_data=FeedFltCb(action="tag", id=feed_id, ref=t.id, page=page),
+        )
+    b.adjust(2)
+    _pager(
+        b, page, pages,
+        lambda p: FeedFltCb(action="tags", id=feed_id, page=p).pack(),
+    )
+    b.row(
+        InlineKeyboardButton(
+            text="◀️ К фильтрам",
+            callback_data=FeedFltCb(action="menu", id=feed_id).pack(),
+        )
+    )
+    return b.as_markup()
+
+
+def feed_sources_kb(
+    feed_id: int, sources: list[Source], muted: set[int], page: int, pages: int
+) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    for src in sources:
+        mark = "🚫" if src.id in muted else "✅"
+        b.button(
+            text=f"{mark} {src.title or src.url}"[:60],
+            callback_data=FeedFltCb(action="src", id=feed_id, ref=src.id, page=page),
+        )
+    b.adjust(1)
+    _pager(
+        b, page, pages,
+        lambda p: FeedFltCb(action="srcs", id=feed_id, page=p).pack(),
+    )
+    b.row(
+        InlineKeyboardButton(
+            text="◀️ К фильтрам",
+            callback_data=FeedFltCb(action="menu", id=feed_id).pack(),
+        )
+    )
+    return b.as_markup()
+
+
 def feed_delete_kb(feed_id: int) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     b.button(text="🗑 Удалить площадку", callback_data=FeedCb(action="del_yes", id=feed_id))
@@ -468,15 +829,51 @@ def admin_menu_kb(pending: int, is_super: bool = True) -> InlineKeyboardMarkup:
         callback_data=AdmCb(action="reqs"),
     )
     b.button(text="📡 Источники", callback_data=AdmCb(action="srcs"))
+    b.button(text="🏷 Теги", callback_data=TagCb(action="admin", page=0))
     b.button(text="📣 Все площадки", callback_data=AdmCb(action="feeds"))
     b.button(text="🎛 Параметры", callback_data=AdmCb(action="params"))
     b.button(text="📊 Статистика", callback_data=AdmCb(action="stats"))
     b.button(text="🔄 Собрать новости", callback_data=AdmCb(action="ingest"))
     b.button(text="♻️ Переразложить темы", callback_data=AdmCb(action="reclass"))
-    b.adjust(2, 2, 2, 2)
+    b.button(text="🧠 Пересобрать саммари", callback_data=AdmCb(action="resum"))
+    b.button(text="🔁 Перечитать статьи", callback_data=AdmCb(action="reread"))
+    b.adjust(2, 2, 2, 2, 2)
     b.row(
         InlineKeyboardButton(
             text="👑 Супер-админы", callback_data=AdmCb(action="admins").pack()
+        )
+    )
+    return b.as_markup()
+
+
+def admin_tags_kb(tags: list[Tag], page: int, pages: int) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    for t in tags:
+        mark = "⏸" if t.hidden else tagging.KINDS.get(t.kind, ("", "🏷"))[1]
+        b.button(
+            text=f"{mark} {t.label} · {t.uses}"[:40],
+            callback_data=TagCb(action="open", id=t.id, page=page),
+        )
+    b.adjust(2)
+    _pager(b, page, pages, lambda p: TagCb(action="admin", page=p).pack())
+    b.row(
+        InlineKeyboardButton(text="◀️ В админку", callback_data=AdmCb(action="menu").pack())
+    )
+    return b.as_markup()
+
+
+def admin_tag_kb(tag: Tag, page: int = 0) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(
+        text="👁 Показать" if tag.hidden else "⏸ Скрыть",
+        callback_data=TagCb(action="hide", id=tag.id, page=page),
+    )
+    b.button(text="🔀 Вид тега", callback_data=TagCb(action="kind", id=tag.id, page=page))
+    b.button(text="🔗 Склеить с другим", callback_data=TagCb(action="merge", id=tag.id, page=page))
+    b.adjust(2, 1)
+    b.row(
+        InlineKeyboardButton(
+            text="◀️ К тегам", callback_data=TagCb(action="admin", page=page).pack()
         )
     )
     return b.as_markup()

@@ -17,6 +17,12 @@ class FeedFlow(StatesGroup):
     custom_thread = State()    # ввод топика форума (ссылка или номер)
 
 
+class SourceFlow(StatesGroup):
+    """Пользователь предлагает свой источник — заявка уходит на модерацию."""
+
+    url = State()
+
+
 class AdminFlow(StatesGroup):
     """Ввод значений в админке. В FSM-данных лежит id объекта или ключ параметра."""
 
@@ -26,3 +32,4 @@ class AdminFlow(StatesGroup):
     topic_edit_keywords = State()
     source_url = State()
     param_value = State()
+    tag_merge = State()

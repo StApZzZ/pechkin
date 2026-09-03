@@ -9,7 +9,7 @@ from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
-from ... import ai, db, ingest, params
+from ... import ai, db, ingest, params, summaries, tags as tagging
 from ...db import repo
 from ...db.models import GLOBAL
 from ...digest import period_since
@@ -50,12 +50,15 @@ async def _menu_view() -> tuple[str, object]:
         data = await repo.stats(s, period_since())
     text = texts.admin_intro(
         f"📰 Новостей за период: <b>{data['news_period']}</b> "
-        f"(всего в базе {data['news_total']}, не разобрано {data['unclassified']})\n"
+        f"(всего в базе {data['news_total']}, не разобрано {data['unclassified']}, "
+        f"не вычитано {data['unread']})\n"
         f"🗂 Темы: {data['topics_global']} общих, {data['topics_personal']} личных\n"
+        f"🏷 Теги: {data['tags']}\n"
         f"📡 Источники: {data['sources_on']} включены, {data['sources_bad']} с ошибкой\n"
         f"📣 Площадки: {data['feeds_on']} из {data['feeds']} активны\n"
         f"👥 Пользователей: {data['users']}\n"
-        f"📥 Заявок на темы: {data['pending']}"
+        f"📥 Заявок: {data['pending_topics']} на темы, "
+        f"{data['pending_sources']} на источники"
     )
     return text, data
 
@@ -318,13 +321,18 @@ async def cb_requests(cb: CallbackQuery) -> None:
     if not await _guard(cb, cb.from_user.id):
         return
     async with db.session() as s:
-        pending = await repo.pending_requests(s)
-    if not pending:
-        await safe_edit(cb, "📥 Заявок на темы нет.", kb.admin_back_kb())
+        topics = await repo.pending_requests(s)
+        sources = await repo.pending_source_requests(s)
+    if not topics and not sources:
+        await safe_edit(cb, "📥 Заявок нет.", kb.admin_back_kb())
         await cb.answer()
         return
-    await safe_edit(cb, f"📥 <b>Заявки на темы</b>: {len(pending)}", kb.admin_back_kb())
-    for req in pending[:10]:
+    await safe_edit(
+        cb,
+        f"📥 <b>Заявки</b>\n\nНа темы: {len(topics)} · на источники: {len(sources)}",
+        kb.admin_back_kb(),
+    )
+    for req in topics[:10]:
         kws = ", ".join(str(k) for k in (req.keywords or [])) or "—"
         await cb.message.answer(
             f"📥 <b>{html.escape(req.title)}</b>\n"
@@ -332,6 +340,67 @@ async def cb_requests(cb: CallbackQuery) -> None:
             f"Ключевые слова: <code>{html.escape(kws)}</code>",
             reply_markup=kb.request_kb(req.id),
         )
+    for req in sources[:10]:
+        await cb.message.answer(
+            f"📥 <b>{html.escape(req.title or req.url)}</b>\n"
+            f"От: <code>{req.user_id}</code>\n"
+            f"Тип: {'Telegram-канал' if req.kind == 'tg' else 'RSS/Atom'}\n"
+            f"Адрес: <code>{html.escape(req.url)}</code>",
+            reply_markup=kb.source_request_kb(req.id),
+        )
+    await cb.answer()
+
+
+@router.callback_query(kb.SrcReqCb.filter())
+async def cb_source_request(cb: CallbackQuery, callback_data: kb.SrcReqCb) -> None:
+    """Решение по заявке на источник. До одобрения адрес не опрашивается."""
+    if not await _guard(cb, cb.from_user.id):
+        return
+    approve = callback_data.action == "ok"
+    async with db.session() as s:
+        req = await repo.get_source_request(s, callback_data.id)
+        if req is None:
+            await cb.answer("Заявка не найдена", show_alert=True)
+            return
+        if req.status != "pending":
+            await cb.answer(f"Заявка уже обработана ({req.status})", show_alert=True)
+            return
+        req.status = "approved" if approve else "rejected"
+        req.decided_by = cb.from_user.id
+        req.decided_at = datetime.now(timezone.utc)
+        duplicate = False
+        if approve:
+            existing = await repo.source_by_url(s, req.url)
+            duplicate = existing is not None
+            if existing is None:
+                src = await repo.create_source(
+                    s, req.kind, req.url, req.title or req.url, added_by=req.user_id
+                )
+                req.source_id = src.id
+            else:
+                req.source_id = existing.id
+        user_id, title, url = req.user_id, req.title or req.url, req.url
+        await s.commit()
+
+    verdict = (
+        f"✅ Источник <b>{html.escape(title)}</b> добавлен — его новости начнут "
+        "приходить после ближайшего опроса."
+        if approve
+        else f"❌ Заявку на источник <b>{html.escape(title)}</b> отклонили."
+    )
+    try:
+        await cb.bot.send_message(user_id, verdict)
+    except Exception:
+        log.info("Не удалось уведомить пользователя %s", user_id)
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except Exception as e:
+        log.info("Кнопки заявки уже сняты: %s", e)
+    if approve and duplicate:
+        note = "ℹ️ Такой источник уже есть, заявка закрыта: "
+    else:
+        note = "✅ Источник добавлен: " if approve else "❌ Отклонено: "
+    await cb.message.answer(note + html.escape(url))
     await cb.answer()
 
 
@@ -455,6 +524,8 @@ async def cb_source(cb: CallbackQuery, callback_data: kb.AdmCb) -> None:
         f"Статус: {'✅ включён' if src.enabled else '⏸ выключен'}\n"
         f"Последний опрос: {fmt_local(src.last_fetch_at)}"
     )
+    if src.added_by:
+        text += f"\nПредложил: <code>{src.added_by}</code>"
     if src.last_error:
         text += f"\n⚠️ Ошибка: <code>{html.escape(src.last_error)}</code>"
     await safe_edit(cb, text, kb.admin_source_kb(src))
@@ -522,18 +593,9 @@ async def cb_source_new(cb: CallbackQuery, state: FSMContext) -> None:
 
 async def add_source(message: Message, raw: str) -> bool:
     """Проверяет и заводит источник. False — адрес не подошёл, ждём другой."""
-    raw = raw.strip()
-    kind = "rss" if raw.lower().startswith("http") else "tg"
-    if kind == "tg":
-        from ...sources import telegram as tg_source
+    from ... import sources as source_probe
 
-        url = tg_source.normalize(raw)
-        probe = await tg_source.probe(url)
-    else:
-        from ...sources import rss as rss_source
-
-        url = raw
-        probe = await rss_source.probe(raw)
+    probe = await source_probe.probe(raw)
     if probe is None:
         await message.answer(
             "⚠️ Источник не отвечает или это не лента новостей.\n"
@@ -542,7 +604,7 @@ async def add_source(message: Message, raw: str) -> bool:
             "публичного Telegram-канала."
         )
         return False
-    title, count = probe
+    kind, url, title, count = probe
     async with db.session() as s:
         if await repo.source_by_url(s, url) is not None:
             await message.answer(
@@ -571,7 +633,7 @@ async def got_source_url(message: Message, state: FSMContext) -> None:
         await state.clear()
 
 
-@router.message(F.chat.type == "private", Command("sources"))
+@router.message(F.chat.type == "private", Command("allsources"))
 async def cmd_sources(message: Message, state: FSMContext) -> None:
     if not await _guard(message, message.from_user.id):
         return
@@ -597,6 +659,162 @@ async def cmd_add_source(
         return
     await state.clear()
     await add_source(message, command.args)
+
+
+# --- Справочник тегов ---
+
+TAGS_INTRO = (
+    "🏷 <b>Теги</b>\n\n"
+    "Словарь растёт сам: теги предлагает ИИ при разборе новости, бот приводит "
+    "их к канону. Здесь мусор прячется, а синонимы склеиваются.\n"
+    "Рядом с тегом — на скольких новостях он стоит."
+)
+
+
+async def _tags_view(page: int) -> tuple[str, object]:
+    per_page = kb.PAGE_TAGS
+    async with db.session() as s:
+        total = await repo.count_tags(s, with_hidden=True)
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = max(0, min(page, pages - 1))
+        rows = await repo.tags_page(
+            s, limit=per_page, offset=page * per_page, with_hidden=True
+        )
+    return f"{TAGS_INTRO}\n\nВсего тегов: {total}.", kb.admin_tags_kb(rows, page, pages)
+
+
+@router.callback_query(kb.TagCb.filter(F.action == "admin"))
+async def cb_tags(cb: CallbackQuery, callback_data: kb.TagCb, state: FSMContext) -> None:
+    if not await _guard(cb, cb.from_user.id):
+        return
+    await state.clear()
+    await safe_edit(cb, *await _tags_view(callback_data.page))
+    await cb.answer()
+
+
+async def _tag_card(tag_id: int, page: int) -> tuple[str, object] | None:
+    async with db.session() as s:
+        tag = await repo.get_tag(s, tag_id)
+        if tag is None:
+            return None
+        target = await repo.get_tag(s, tag.alias_of) if tag.alias_of else None
+    text = (
+        f"🏷 <b>{html.escape(tag.label)}</b>\n"
+        f"Код: <code>{html.escape(tag.slug)}</code>\n"
+        f"Вид: {tagging.kind_title(tag.kind)}\n"
+        f"Новостей: {tag.uses}\n"
+        f"Статус: {'⏸ скрыт' if tag.hidden else '✅ показывается'}"
+    )
+    if target is not None:
+        text += f"\nСклеен с: <b>{html.escape(target.label)}</b>"
+    return text, kb.admin_tag_kb(tag, page)
+
+
+@router.callback_query(kb.TagCb.filter(F.action == "open"))
+async def cb_tag_open(cb: CallbackQuery, callback_data: kb.TagCb) -> None:
+    if not await _guard(cb, cb.from_user.id):
+        return
+    card = await _tag_card(callback_data.id, callback_data.page)
+    if card is None:
+        await cb.answer("Тег удалён", show_alert=True)
+        return
+    await safe_edit(cb, *card)
+    await cb.answer()
+
+
+@router.callback_query(kb.TagCb.filter(F.action == "hide"))
+async def cb_tag_hide(cb: CallbackQuery, callback_data: kb.TagCb) -> None:
+    if not await _guard(cb, cb.from_user.id):
+        return
+    async with db.session() as s:
+        tag = await repo.get_tag(s, callback_data.id)
+        if tag is None:
+            await cb.answer("Тег удалён", show_alert=True)
+            return
+        tag.hidden = not tag.hidden
+        await s.commit()
+    card = await _tag_card(callback_data.id, callback_data.page)
+    if card:
+        await safe_edit(cb, *card)
+    await cb.answer("Сохранено")
+
+
+@router.callback_query(kb.TagCb.filter(F.action == "kind"))
+async def cb_tag_kind(cb: CallbackQuery, callback_data: kb.TagCb) -> None:
+    """Вид тега переключается по кругу: видов четыре, отдельный экран лишний."""
+    if not await _guard(cb, cb.from_user.id):
+        return
+    order = list(tagging.KINDS)
+    async with db.session() as s:
+        tag = await repo.get_tag(s, callback_data.id)
+        if tag is None:
+            await cb.answer("Тег удалён", show_alert=True)
+            return
+        current = order.index(tag.kind) if tag.kind in order else -1
+        tag.kind = order[(current + 1) % len(order)]
+        title = tagging.kind_title(tag.kind)
+        await s.commit()
+    card = await _tag_card(callback_data.id, callback_data.page)
+    if card:
+        await safe_edit(cb, *card)
+    await cb.answer(title)
+
+
+@router.callback_query(kb.TagCb.filter(F.action == "merge"))
+async def cb_tag_merge(cb: CallbackQuery, callback_data: kb.TagCb, state: FSMContext) -> None:
+    if not await _guard(cb, cb.from_user.id):
+        return
+    async with db.session() as s:
+        tag = await repo.get_tag(s, callback_data.id)
+    if tag is None:
+        await cb.answer("Тег удалён", show_alert=True)
+        return
+    await state.set_state(AdminFlow.tag_merge)
+    await state.update_data(tag_id=tag.id, tag_page=callback_data.page)
+    await cb.message.answer(
+        f"🔗 В какой тег влить <b>{html.escape(tag.label)}</b>?\n"
+        "Пришлите код целевого тега — например <code>kubernetes</code>.\n\n"
+        "Новости переедут к нему, а этот останется синонимом: фильтры "
+        "пользователей доедут до нового тега, а не осыплются.",
+        reply_markup=kb.cancel_kb(),
+    )
+    await cb.answer()
+
+
+@router.message(AdminFlow.tag_merge, F.text)
+async def got_tag_merge(message: Message, state: FSMContext) -> None:
+    if not await _guard(message, message.from_user.id):
+        await state.clear()
+        return
+    data = await state.get_data()
+    src_id = int(data.get("tag_id") or 0)
+    page = int(data.get("tag_page") or 0)
+    slug = tagging.normalize(message.text)
+    if slug is None:
+        await message.answer("Не похоже на тег. Пришлите код — например <code>go</code>.")
+        return
+    async with db.session() as s:
+        target = await repo.tag_by_slug(s, slug)
+        if target is None:
+            await message.answer(
+                f"Тега <code>{html.escape(slug)}</code> нет. "
+                "Пришлите код существующего тега."
+            )
+            return
+        if target.id == src_id:
+            await message.answer("Это тот же самый тег. Пришлите другой код.")
+            return
+        moved = await repo.merge_tags(s, src_id, target.id)
+        name = target.label
+        await s.commit()
+    await state.clear()
+    await message.answer(
+        f"🔗 Склеено: новостей переехало {moved}, теперь это "
+        f"<b>{html.escape(name)}</b>.",
+        reply_markup=kb.main_menu(True),
+    )
+    text, markup = await _tags_view(page)
+    await message.answer(text, reply_markup=markup)
 
 
 # --- Параметры ---
@@ -750,18 +968,27 @@ async def cb_stats(cb: CallbackQuery) -> None:
         data = await repo.stats(s, since)
         topics = await repo.global_topics(s, enabled_only=False)
         by_topic = {t.title: await repo.count_for_topic(s, t.id, since) for t in topics}
+        top_tags = await repo.tags_since(s, since, limit=15)
     lines = [
         "📊 <b>Статистика</b>",
         "",
         f"Новостей за период: <b>{data['news_period']}</b>",
-        f"Всего в базе: {data['news_total']} (не разобрано {data['unclassified']})",
+        f"Всего в базе: {data['news_total']} (не разобрано {data['unclassified']}, "
+        f"не вычитано {data['unread']})",
         "",
         "<b>По темам за период:</b>",
     ]
     lines += [f"• {html.escape(name)}: {count}" for name, count in by_topic.items()]
+    if top_tags:
+        lines += [
+            "",
+            "<b>Частые теги за период:</b>",
+            ", ".join(f"{html.escape(t.label)}" for t in top_tags),
+        ]
     lines += [
         "",
         f"Источники: {data['sources_on']} вкл., {data['sources_bad']} с ошибкой",
+        f"Теги: {data['tags']}",
         f"Площадки: {data['feeds_on']} из {data['feeds']}",
         f"Пользователи: {data['users']}",
         "",
@@ -787,7 +1014,41 @@ async def cb_ingest(cb: CallbackQuery) -> None:
         return
     await cb.message.answer(
         f"🔄 Готово. Новых новостей: <b>{result['added']}</b>, "
-        f"разобрано: {result['classified']}, источников с ошибкой: {result['errors']}."
+        f"вычитано статей: {result['read']} (не отдались {result['read_failed']}), "
+        f"разобрано: {result['classified']}, "
+        f"саммари по разделам: {result['sections']}, "
+        f"источников с ошибкой: {result['errors']}."
+    )
+
+
+@router.callback_query(kb.AdmCb.filter(F.action == "resum"))
+async def cb_resummarize(cb: CallbackQuery) -> None:
+    if not await _guard(cb, cb.from_user.id):
+        return
+    await cb.answer("Пересобираю саммари…")
+    try:
+        sections = await summaries.rebuild()
+    except Exception as e:
+        log.exception("Пересборка саммари не удалась")
+        await cb.message.answer(f"⚠️ Не вышло: {html.escape(str(e)[:200])}")
+        return
+    await cb.message.answer(
+        f"🧠 Саммари пересобраны по {sections} разделам."
+        if sections
+        else "🧠 За период новостей нет — пересобирать нечего."
+    )
+
+
+@router.callback_query(kb.AdmCb.filter(F.action == "reread"))
+async def cb_reread(cb: CallbackQuery) -> None:
+    if not await _guard(cb, cb.from_user.id):
+        return
+    count = await ingest.reread_recent()
+    await cb.answer("Помечено к перечитыванию")
+    await cb.message.answer(
+        f"🔁 К повторному вычитыванию помечено новостей: <b>{count}</b>.\n"
+        "Бот пройдёт по ссылкам в ближайшие циклы сбора — по "
+        f"{params.get_int('article_read_limit')} за раз."
     )
 
 

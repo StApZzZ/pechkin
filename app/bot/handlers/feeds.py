@@ -1,6 +1,7 @@
 """Площадки публикации: личная сводка, каналы и чаты, их расписание и темы."""
 import html
 import logging
+import math
 from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
@@ -10,7 +11,15 @@ from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 
 from ... import db, digest, params
 from ...db import repo
-from ...db.models import Feed
+from ...db.models import (
+    FILTER_SOURCE,
+    FILTER_TAG,
+    MODE_EXCLUDE,
+    MODE_INCLUDE,
+    SCOPE_FEED,
+    SCOPE_USER,
+    Feed,
+)
 from ...timeutil import DAY_PRESETS, add_time, compute_next_run, parse_hhmm, remove_time
 from .. import keyboards as kb
 from .. import texts
@@ -771,6 +780,161 @@ async def got_thread(message: Message, state: FSMContext) -> None:
     if view:
         text, markup = view
         await message.answer(text, reply_markup=markup)
+
+
+# --- Фильтры площадки: свой набор тегов и источников ---
+
+def _filter_scope(feed: Feed) -> tuple[str, int]:
+    """Чьи фильтры правит эта карточка.
+
+    Личная сводка живёт фильтрами своего владельца — теми же, которыми он
+    чистит ленту в личке: два независимых набора «что мне не интересно»
+    человеку не нужны, он про них забудет.
+    """
+    if feed.kind == "dm":
+        return SCOPE_USER, feed.owner_id
+    return SCOPE_FEED, feed.id
+
+
+async def _filters_view(feed: Feed) -> tuple[str, object]:
+    scope, scope_id = _filter_scope(feed)
+    async with db.session() as s:
+        include = await repo.filter_ids(s, scope, scope_id, FILTER_TAG, MODE_INCLUDE)
+        exclude = await repo.filter_ids(s, scope, scope_id, FILTER_TAG, MODE_EXCLUDE)
+        muted = await repo.filter_ids(s, scope, scope_id, FILTER_SOURCE)
+    intro = texts.FEED_FILTERS_DM if feed.kind == "dm" else texts.FEED_FILTERS_INTRO
+    return intro, kb.feed_filters_kb(feed, len(include) + len(exclude), len(muted))
+
+
+@router.callback_query(kb.FeedFltCb.filter(F.action == "menu"))
+async def cb_filters(cb: CallbackQuery, callback_data: kb.FeedFltCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    await safe_edit(cb, *await _filters_view(feed))
+    await cb.answer()
+
+
+async def _tags_view(feed: Feed, page: int) -> tuple[str, object]:
+    scope, scope_id = _filter_scope(feed)
+    since = digest.period_since(digest.feed_period(feed))
+    async with db.session() as s:
+        rows = await repo.tags_since(s, since, limit=200)
+        include = await repo.filter_ids(s, scope, scope_id, FILTER_TAG, MODE_INCLUDE)
+        exclude = await repo.filter_ids(s, scope, scope_id, FILTER_TAG, MODE_EXCLUDE)
+        # отмеченный тег остаётся в списке, даже если за период он не
+        # встретился: иначе снять галочку было бы нечем
+        extra = await repo.tags_by_ids(s, (include | exclude) - {t.id for t in rows})
+    rows = rows + extra
+    per_page = kb.PAGE_TAGS
+    pages = max(1, math.ceil(len(rows) / per_page))
+    page = max(0, min(page, pages - 1))
+    chunk = rows[page * per_page : (page + 1) * per_page]
+    text = (
+        "🏷 <b>Теги выпуска</b>\n\n"
+        "☐ — тег ни на что не влияет\n"
+        "✅ — в выпуск пойдут <b>только</b> новости с отмеченными тегами\n"
+        "🚫 — такие новости в выпуск не попадут"
+    )
+    if feed.kind == "dm":
+        text += "\n\nЭто ваши личные фильтры: они действуют и в списке новостей."
+    if not rows:
+        text += "\n\n<i>Тегов пока нет: они появляются, когда бот разбирает новости.</i>"
+    return text, kb.feed_tags_kb(feed.id, chunk, include, exclude, page, pages)
+
+
+@router.callback_query(kb.FeedFltCb.filter(F.action == "tags"))
+async def cb_filter_tags(cb: CallbackQuery, callback_data: kb.FeedFltCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    await safe_edit(cb, *await _tags_view(feed, callback_data.page))
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedFltCb.filter(F.action == "tag"))
+async def cb_filter_tag(cb: CallbackQuery, callback_data: kb.FeedFltCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    scope, scope_id = _filter_scope(feed)
+    async with db.session() as s:
+        include = await repo.filter_ids(s, scope, scope_id, FILTER_TAG, MODE_INCLUDE)
+        exclude = await repo.filter_ids(s, scope, scope_id, FILTER_TAG, MODE_EXCLUDE)
+        # по кругу: ☐ → ✅ только он → 🚫 скрыть → ☐
+        if callback_data.ref in include:
+            await repo.toggle_filter(
+                s, scope, scope_id, FILTER_TAG, callback_data.ref, MODE_EXCLUDE
+            )
+            note = "🚫 Скрыт"
+        elif callback_data.ref in exclude:
+            await repo.toggle_filter(
+                s, scope, scope_id, FILTER_TAG, callback_data.ref, MODE_EXCLUDE
+            )
+            note = "☐ Не влияет"
+        else:
+            await repo.toggle_filter(
+                s, scope, scope_id, FILTER_TAG, callback_data.ref, MODE_INCLUDE
+            )
+            note = "✅ Только он"
+        await s.commit()
+    await safe_edit(cb, *await _tags_view(feed, callback_data.page))
+    await cb.answer(note)
+
+
+async def _sources_view(feed: Feed, page: int) -> tuple[str, object]:
+    scope, scope_id = _filter_scope(feed)
+    async with db.session() as s:
+        rows = await repo.sources(s, enabled_only=True)
+        muted = await repo.filter_ids(s, scope, scope_id, FILTER_SOURCE)
+    per_page = kb.PAGE_SOURCES
+    pages = max(1, math.ceil(len(rows) / per_page))
+    page = max(0, min(page, pages - 1))
+    chunk = rows[page * per_page : (page + 1) * per_page]
+    text = (
+        "📡 <b>Источники выпуска</b>\n\n"
+        "🚫 — новости этой ленты в выпуск не попадут."
+    )
+    if feed.kind == "dm":
+        text += "\nЭто те же настройки, что в разделе «📡 Источники»."
+    return text, kb.feed_sources_kb(feed.id, chunk, muted, page, pages)
+
+
+@router.callback_query(kb.FeedFltCb.filter(F.action == "srcs"))
+async def cb_filter_sources(cb: CallbackQuery, callback_data: kb.FeedFltCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    await safe_edit(cb, *await _sources_view(feed, callback_data.page))
+    await cb.answer()
+
+
+@router.callback_query(kb.FeedFltCb.filter(F.action == "src"))
+async def cb_filter_source(cb: CallbackQuery, callback_data: kb.FeedFltCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    scope, scope_id = _filter_scope(feed)
+    async with db.session() as s:
+        on = await repo.toggle_filter(
+            s, scope, scope_id, FILTER_SOURCE, callback_data.ref
+        )
+        await s.commit()
+    await safe_edit(cb, *await _sources_view(feed, callback_data.page))
+    await cb.answer("🚫 Выключен" if on else "✅ Включён")
+
+
+@router.callback_query(kb.FeedFltCb.filter(F.action == "reset"))
+async def cb_filter_reset(cb: CallbackQuery, callback_data: kb.FeedFltCb) -> None:
+    feed = await _load(cb, callback_data.id)
+    if feed is None:
+        return
+    scope, scope_id = _filter_scope(feed)
+    async with db.session() as s:
+        await repo.clear_filters(s, scope, scope_id)
+        await s.commit()
+    await safe_edit(cb, *await _filters_view(feed))
+    await cb.answer("Фильтры сняты")
 
 
 @router.callback_query(kb.FeedCb.filter(F.action == "toggle"))

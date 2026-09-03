@@ -184,18 +184,23 @@ async def read_pending() -> tuple[int, int]:
     return ok, fail
 
 
-def _fit_batch(items: list, max_items: int, max_chars: int) -> list:
+def _fit_batch(items: list, max_items: int, max_chars: int, per_item: int) -> list:
     """Пачка для одного запроса к ИИ: и по числу новостей, и по объёму текста.
 
     Полный текст статьи в десятки раз длиннее анонса, поэтому одного лишь
     ограничения «15 новостей за раз» стало мало: пятнадцать лонгридов не влезут
     ни в контекст модели, ни в таймаут. Одна новость проходит всегда — иначе
     единственный сверхдлинный текст заткнул бы очередь навсегда.
+
+    Считаем ровно то, что уедет в промпт: в запрос идёт не вся статья, а
+    первые per_item символов. Мерить хранимую длину значит завысить объём в
+    несколько раз — пачки выходят по одной новости, и запросов к ИИ втрое
+    больше, чем нужно.
     """
     out: list = []
     total = 0
     for item in items:
-        size = len(classify.item_text(item))
+        size = min(len(classify.item_text(item)), per_item)
         if out and (len(out) >= max_items or total + size > max_chars):
             break
         out.append(item)
@@ -209,13 +214,14 @@ async def classify_pending() -> int:
     """Разбирает всё вычитанное: заголовок, суть, темы, теги. Возвращает число."""
     batch_size = max(1, params.get_int("ai_batch_size"))
     batch_chars = max(2000, params.get_int("ai_batch_chars"))
+    per_item = max(400, params.get_int("article_chars"))
     max_tags = max(0, params.get_int("max_tags_per_item"))
     processed = 0
     while processed < CLASSIFY_LIMIT:
         async with db.session() as s:
             topics = await repo.classifiable_topics(s)
             queue = await repo.unclassified_items(s, batch_size)
-        items = _fit_batch(queue, batch_size, batch_chars)
+        items = _fit_batch(queue, batch_size, batch_chars, per_item)
         if not items:
             break
         verdicts = await classify_batch(items, topics)

@@ -1416,12 +1416,16 @@ async def test_pipeline() -> None:
         def __init__(self, n, size):
             self.id, self.article, self.body = n, "x" * size, ""
 
-    batch = ingest._fit_batch([Big(1, 5000), Big(2, 5000), Big(3, 5000)], 15, 12000)
+    batch = ingest._fit_batch([Big(1, 5000), Big(2, 5000), Big(3, 5000)], 15, 12000, 5000)
     check("пачка режется по объёму текста", [b.id for b in batch] == [1, 2],
           str([b.id for b in batch]))
-    by_count = ingest._fit_batch([Big(n, 10) for n in range(5)], 3, 12000)
+    by_count = ingest._fit_batch([Big(n, 10) for n in range(5)], 3, 12000, 5000)
     check("пачка режется и по числу новостей", len(by_count) == 3)
-    huge = ingest._fit_batch([Big(1, 999999), Big(2, 10)], 15, 12000)
+    # в промпт уходит только начало статьи — по нему и считаем
+    trimmed = ingest._fit_batch([Big(n, 20000) for n in range(9)], 15, 24000, 4000)
+    check("объём считается по обрезанному тексту, а не по хранимому",
+          len(trimmed) == 6, f"{len(trimmed)} новостей в пачке")
+    huge = ingest._fit_batch([Big(1, 999999), Big(2, 10)], 15, 12000, 999999)
     check("одна огромная статья очередь не затыкает", [b.id for b in huge] == [1])
 
     count = await ingest.reread_recent(days=1)
